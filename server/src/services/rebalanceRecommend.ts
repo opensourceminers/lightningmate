@@ -31,8 +31,8 @@ import {
   type FeeRecommendation,
   type FeeRecState,
 } from "./feeRecommend.js";
-import { leaseRunning, type SoldLease } from "./leaseCaps.js";
-import { standardChannelId } from "./leases.js";
+import type { SoldLease } from "./leaseCaps.js";
+import { soldState, standardChannelId } from "./leases.js";
 import type { OverrideMap } from "./overrides.js";
 
 /**
@@ -355,8 +355,8 @@ function channelsByPeer(active: readonly ChannelView[]): Map<string, ChannelView
  *    with no flow and ranked FIRST, though it hasn't shown how it routes;
  *  - a private one — a wallet's channel routes nothing back, so every target
  *    read "no route found at any size";
- *  - one sold through Magma or LSPS1 in its lease — its balance is the
- *    buyer's inbound;
+ *  - one sold through Magma or LSPS1, its lease running or just over — its
+ *    balance is the buyer's inbound, and then what is sold next (soldState);
  *  - one that drains at all (net outflow in 14 days) — today's source is
  *    next week's paid refill;
  *  - a top earner, and the single best earner on any node (the top-earner
@@ -400,13 +400,6 @@ export function sourceVerdicts(
 ): Map<string, SourceInfo | string> {
   const revenue = (c: ChannelView) => feeById.get(c.id)?.metrics.revenue30d ?? 0;
   const best = active.reduce<ChannelView | null>((top, c) => (revenue(c) > (top ? revenue(top) : 0) ? c : top), null);
-  // By outpoint, or — for a sale only Amboss knows of — by the channel it names.
-  const sold = (c: ChannelView) =>
-    ctx.soldLeases.some(
-      (l) =>
-        (l.fundingOutpoint === `${c.transactionId}:${c.transactionVout}` || (!!l.channelId && standardChannelId(l.channelId) === c.id)) &&
-        leaseRunning(l, c.id, ctx.currentBlock),
-    );
   const byPeer = channelsByPeer(active);
   const verdict = (c: ChannelView): SourceInfo | string => {
     if (overrides[c.id]?.mode === "exclude") return "it is excluded from the autopilot";
@@ -416,7 +409,9 @@ export function sourceVerdicts(
     const target = m.targetLocalRatio ?? 0.5;
     if (c.private) return "it is a private channel — nothing routes back through one";
     if (m.channelAgeDays == null || m.channelAgeDays < cfg.sourceMinAgeDays) return `it is younger than ${cfg.sourceMinAgeDays} days`;
-    if (sold(c)) return "it was sold (Magma or LSP) and its lease is running — its balance is the buyer's inbound";
+    const sold = soldState(ctx.soldLeases, c, ctx.currentBlock);
+    if (sold?.running) return "it was sold (Magma or LSP) and its lease is running — its balance is the buyer's inbound";
+    if (sold) return "it was sold (Magma or LSP) and its lease ended less than a week ago — its coins are for the next sale";
     if (c.localRatio < target + cfg.sourceExcessThreshold) {
       // not enough excess
       return `it holds ${pct(c.localRatio)} locally — a source holds ${pct(target + cfg.sourceExcessThreshold)} or more (${pct(cfg.sourceExcessThreshold)} above its ${pct(target)} target)`;
@@ -557,6 +552,12 @@ export function classify(ch: ChannelView, fee: FeeRecommendation | undefined, cf
   // §6 dead / weak-peer target → close candidate, never rebalance — once it
   // has had the 30 days its flow is judged over
   const young = m?.channelAgeDays != null && m.channelAgeDays < CLOSE_CANDIDATE_MIN_DAYS;
+  if (m?.peerGate === "weak" && m.soldFloorPpm != null) {
+    // (A sold channel is no close candidate: its lease decides when it closes.)
+    rec.state = "watching";
+    rec.reasons.push("sold channel (Magma or LSP) with no flow in 30 days — nothing shows a refill would sell");
+    return rec;
+  }
   if (fee?.state === "close_candidate" || (m?.peerGate === "weak" && !young)) {
     rec.state = "close_candidate";
     rec.blockedBy.push("weak peer / no 30d flow");

@@ -43,7 +43,7 @@ import {
   type ChainReads,
   type Reservation,
 } from "./capital.js";
-import { leaseCapFrom, type LeaseCap, type OfferFeeCaps, type SoldLease } from "./leaseCaps.js";
+import { leaseCapFrom, openingFee, type LeaseCap, type OfferFeeCaps, type SoldLease } from "./leaseCaps.js";
 import { outboundRouting } from "./http.js";
 import { socksResolve } from "./torProxy.js";
 
@@ -560,6 +560,10 @@ export class Lsps1Service {
     /** Shared with the autopilot (index.ts): one mutex and one set of
      *  reservations for every on-chain commitment. */
     capital?: CapitalLedger,
+    /** The routing fee a channel sold to this buyer opens with
+     *  (Autopilot.soldRoutingFee), before the order's promise — it never
+     *  fails. Without it, LND's own default. */
+    private readonly soldRoutingFee?: (buyerPubkey: string) => Promise<{ feeRatePpm: number; baseFeeMsat: number }>,
   ) {
     this.ordersStore = new JsonStore<Lsps1Order[]>(dataDir, "lsps1-orders.json");
     this.orders = this.ordersStore.read([]);
@@ -1179,15 +1183,25 @@ export class Lsps1Service {
   }
   /** The open itself — the buyer was connected before the mutex (lndConnect).
    *  The channel carries its order's tag, so an open whose outcome is unclear
-   *  is found in LND by its own order (findOurOpen). */
-  private lndOpen(order: Lsps1Order, feeRate: number | undefined) {
+   *  is found in LND by its own order (findOurOpen) — and a sold channel's
+   *  routing fee from the start (startingRoutingFee): before, it opened with
+   *  LND's default, 1 sat + 1 ppm, until the fee autopilot's next run — for
+   *  good with fee automation off. */
+  private lndOpen(order: Lsps1Order, feeRate: number | undefined, routing: { routingFeePpm?: number; routingBaseFeeMsat?: number } = {}) {
     return fundChannel(this.writeLnd!, {
       pubkey: order.peer,
       localTokens: order.lspBalanceSat,
       feeRate,
       isPrivate: !order.announceChannel,
       description: saleTag("lsps1", order.orderId),
+      ...routing,
     });
+  }
+  /** The routing fee a sold channel opens with, never above what its order
+   *  promised. */
+  private async startingRoutingFee(order: Lsps1Order): Promise<{ routingFeePpm?: number; routingBaseFeeMsat?: number }> {
+    const start = await this.soldRoutingFee?.(order.peer);
+    return start ? openingFee(start, { feeRateCapPpm: order.feeRateCapPpm, baseFeeCapSats: order.baseFeeCapSats }) : {};
   }
   /** The chain tip LND knows (the held payment's deadline is a height). */
   private async lndHeight(): Promise<number> {
@@ -2020,11 +2034,15 @@ export class Lsps1Service {
         }
         this.noteWaitingForBuyer(order, false);
         if (this.stopping) return;
+        // (Outside the mutex too: the network graph behind it may have to be
+        // read first.)
+        const routing = await this.startingRoutingFee(order);
+        if (this.stopping) return;
         // One open at a time across Magma, LSPS1 and the autopilot — held only
         // for this attempt, never across the retry wait above.
         let step: Awaited<ReturnType<Lsps1Service["openOnce"]>>;
         try {
-          step = await this.capital.mutex.run("lsps1 open", () => this.openOnce(order));
+          step = await this.capital.mutex.run("lsps1 open", () => this.openOnce(order, routing));
         } catch (err) {
           // LND didn't answer a read before the open (the balance, the
           // buyer's channels): nothing was sent — try again in a while.
@@ -2156,7 +2174,7 @@ export class Lsps1Service {
   /** One open attempt, inside the on-chain mutex: check capital with a fresh
    *  balance, record the intent, open, record the outpoint. `done` with the
    *  channel on the order: the caller settles, once the mutex is released. */
-  private async openOnce(order: Lsps1Order): Promise<{ done: true } | { done: false; error: string; retry: boolean; unclear?: boolean; feeWait?: boolean }> {
+  private async openOnce(order: Lsps1Order, routing: { routingFeePpm?: number; routingBaseFeeMsat?: number } = {}): Promise<{ done: true } | { done: false; error: string; retry: boolean; unclear?: boolean; feeWait?: boolean }> {
     // A channel on record already (a late open's, recorded while this one
     // waited for the mutex): never a second (review of P9 round 2, N-1).
     if (order.channel) return { done: true };
@@ -2251,7 +2269,7 @@ export class Lsps1Service {
     try {
       let timer: NodeJS.Timeout | undefined;
       let timedOut = false;
-      const opening = this.lndOpen(order, feeRate);
+      const opening = this.lndOpen(order, feeRate, routing);
       const res = await Promise.race([
         opening,
         new Promise<{ ok: false; error: string }>((resolve) => {

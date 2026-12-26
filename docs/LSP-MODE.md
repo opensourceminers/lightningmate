@@ -185,6 +185,11 @@ Wallet compatibility (package P5 of the 2026-10 review):
   at once. Then the payment is refunded. While it waits the order's size is
   reserved in the capital Magma selling and the channel autopilot share; the
   six hours keep a buyer that pays and stays away from holding it for a day.
+- The channel opens with a routing fee of its own: at least what other nodes
+  charge into the buyer, and at least Protect ppm, never above what the order
+  promised ("What a sold channel charges" in AUTOPILOT-STRATEGY.md). Before, it
+  opened at LND's default (1 sat + 1 ppm) until the fee autopilot's next run —
+  for good with fee automation off.
 - The funding fee rate is read when the channel is opened, not when it was
   paid. Should opening and closing the channel then cost more than the order
   brings, the open waits for lower fees (inside the same six hours) and the

@@ -112,7 +112,7 @@ neutralPpm        80     # the curve's level for a balanced channel (at its targ
                          # target: raising it doesn't raise a channel routing at a lower fee (held, see below),
                          # and a channel that sells above it keeps its fee
 maxPpm          1000     # priciest (fully drained)
-protectPpm       350     # where a drained-but-still-wanted channel is ramped to
+protectPpm       350     # where a drained-but-still-wanted channel is ramped to — and the least a sold channel charges
 newChannelMinPpm  80     # floor for a new channel (its first 14 days, or until its third forward)
 baseFeeMsat        0     # flat base fee to set (0 = volume-first)
 stepPpm           10     # round to this — the policy's "Round to" (the engine's own default is 25)
@@ -137,7 +137,8 @@ drained. Only these move in one update, each for a reason of its own: a **step b
 last fee that sold, see below), an idle channel
 dropping to its **flow-won price** or to the **market price** into its peer (evidence, not a
 guess — and nothing is at stake on a channel nobody routes through), a **pin** (the
-operator's value), the **new-channel floor**, a broken **lease promise**, and a fee outside
+operator's value), the **new-channel floor**, a **sold channel's** (see "What a sold channel
+charges"), a broken **lease promise**, and a fee outside
 the policy's **min/max** (a fee below the min goes to the min, and raises step on from
 there — counted from the balanced level, a fee of 0 went "0 → 100" in one update).
 
@@ -254,8 +255,8 @@ channel starting above its best price stays there — the price of this decision
 the benchmark, the replacement cost, the demand ramp — waits until the channel sold at least
 once at the fee it charges now, since that fee was set (by the fee-change log); the Why says
 so ("hold: nothing sold at X ppm since it was set — not raised toward Y ppm before a sale").
-The profit floor, a new channel's floor, the min/max range, pins and lease promises are not
-held by it. The **protect ramp** is (review 2026-11-10, FEE-1): below Protect ppm a drained
+The profit floor, a new channel's floor, a sold channel's, the min/max range, pins and lease
+promises are not held by it. The **protect ramp** is (review 2026-11-10, FEE-1): below Protect ppm a drained
 channel is lifted only when it sold at the fee it charges now, or refused an HTLC for lack of
 balance, since that fee was set — each step of the ramp anew (`protect: drained (N% local),
 but nothing sold at X ppm since it was set — not ramped toward P ppm before a sale`). Before,
@@ -268,6 +269,37 @@ through three channels were three sales) — for the demand and drain ramps' thr
 gate's proof alike. When the forwards couldn't be read completely, sales are unknown and the
 ordinary raises go on as before. The hold names the aim as your max bounds it.
 
+**What a sold channel charges.** A channel this node sold (Magma, LSP mode) charges at least
+**what other nodes charge into its buyer** — the capacity-weighted median of the public graph,
+the market reference above, on the "Round to" grid — and at least **`protectPpm`**, inside
+min..max; with fewer than three public channels into the buyer to compare with, `protectPpm`. It
+opens at that fee, is taken to it in one move whatever sold at the fee before (at the operator's
+cooldown, not the 72 h of a raise), and none of the rules that offer an idle or a full channel
+cheaper apply to it: no no-flow lowering, no idle test, no benchmark or market lowering, no sale
+of what it holds over its target. Above that fee everything works as on any channel — what
+sells is kept and tried higher, what doesn't comes down again, to this floor. Pins and `exclude`
+win, and the lease's own promise is kept over all of it. A fee already within the anti-churn
+threshold of the floor (25 ppm or 20 %, whichever is more) is left where it is. The move to the floor is no raise on
+trial: no step-back undoes it, and when the channel stops being sold its fee comes down step by
+step. A sale only Amboss knows of (from before the order journal, or made with another tool) has
+its order read once — promise, lease length, channel; until that is read its fee is held where it is.
+
+Why: until its lease ends the coins in it wait to be sold again, for ten to a hundred times what
+a payment brings at an idle channel's fee — a lease of 30 days brings about 3,000 ppm. A sold
+channel stands full because it was sold full, not because its price is wrong. Before, the engine
+took it for an idle one and walked it from a new channel's 80 ppm down to the min: on 2026-12-26
+10M and 4.5M sold sat stood at 25 ppm where others charged 500 and 240 to 450 into the same
+buyers, and a third channel, 726k, was empty six days after it opened — 1.4M sat had gone out
+through it for 141 sat. What goes out there comes back in through channels that are full already.
+
+It holds for the lease and **about a week after it** (1,008 blocks): a finished Magma lease's
+channel is closed to sell its coins again, and that close may have to wait for the buyer's node or
+for lower on-chain fees — before, the fee stage of the very run that found the lease over dropped
+the channel to the last price that ever won flow. The refills go by the same answer
+(`leases.ts soldState`): such a channel is no source while it is sold. Its state on the Fees tab
+is `sold` — or, drained or refilled at a cost, that state's own — never `close_candidate`; once its
+lease is over the close list ranks one as idle as a close candidate like one.
+
 **Step back.** A fee the autopilot raised and then not sold at for 48 h, while the channel had
 something to sell (local balance minus its 1 % reserve at least max(50k, 1 % of capacity))
 and refused no HTLC for lack of balance since the fee was set (those are buyers at this
@@ -279,8 +311,8 @@ where none of them sold, to the fee before the climb's first raise — and never
 Rebalancing): not at all when a level at or above the current fee sold three times. Before,
 it went back one raise only: a ramp that went 80 → 350 ppm in 42 hours past buyers who paid
 up to 150 stepped back to 340 and stayed above them for months. A **floor is where it
-stops** (FEE-8): the policy's min, a new channel's protected fee, the profit floor of the
-refills still in the channel — the step back lands on the highest of them, its Why names
+stops** (FEE-8): the policy's min, a new channel's protected fee, the least a sold channel
+charges, the profit floor of the refills still in the channel — the step back lands on the highest of them, its Why names
 which (“back to P ppm, its profit floor, what its refills cost”), and with no room below the
 fee there is no step back (before, “step back … to 80 ppm” stood over a fee a floor kept).
 The 48 h count from the raise, or from when the channel last got
@@ -296,7 +328,7 @@ a raise stepped back whose earlier fee wasn't known (a manual apply
 that couldn't read LND's fee is on record with an unknown "from" — it read as a raise from 0).
 For 7 days after a step-back, the fee it stepped back from is not raised to again — a raise
 stops on the grid step below it ("guard: stepped back from …"), the profit floor, a new
-channel's floor, the min, pins and lease promises excepted; the protect ramp is bound by it
+channel's floor, a sold channel's, the min, pins and lease promises excepted; the protect ramp is bound by it
 (below Protect ppm it goes no higher than that — the price nobody bought at is not ramped
 back to under another name). The memory **grows** (FEE-11):
 a step-back that ends no higher than the one before it is a repeat, and the fee is then not
@@ -403,13 +435,13 @@ idle).
    - draining fast (gross ≥0.2, net ≥0.1 of capacity in 14d) → ×1.1 (small nudge up)
    - steady outbound demand → ×1.05
    - idle **and** over-local → ×0.85 (**explore** a lower fee to attract flow; not when in demand,
-     nor on a brand-new channel)
+     nor on a brand-new channel or a sold one)
 
 5. **Benchmark modifier** (only with ≥5 channels): compare this channel's flow to the node
    median. Outperforming + draining → ×1.05. **Top earners are never pushed cheaper** by
    this nudge, the explore test or the market (only the balance curve or a measured
    elasticity below 1 can lower one).
-   Well below average + over-local → ×0.95 (test lower).
+   Well below average + over-local → ×0.95 (test lower; not a sold channel).
 
 6. **Elasticity** (learned per channel — only from strong evidence): at least 4 measured fee
    changes on the channel that all point the same way, each with ≥ 10 forwards before and
@@ -487,6 +519,8 @@ idle).
    - new channel (<14 days, <3 forwards) → at least `newChannelMinPpm` (three days were less
      than gossip and other nodes' pathfinding need to try a new channel at all: one was at its
      protected fee for 2.9 days and at the min a day later — review 2026-11-10, FEE-7)
+   - sold channel → at least what others charge into its buyer, and at least `protectPpm` — see
+     "What a sold channel charges"
    - profit floor (the refills still in the channel, see 1) → ramped toward it (4 steps a move)
    - **protect**: drained (<10% local) **but still in demand** (forwards, or refused HTLCs a
      refill could have carried — possible demand) → ramped toward `protectPpm` (4 steps a
@@ -504,7 +538,7 @@ idle).
     has ≥10% local — or, drained, still at least max(50k sat, 1 % of capacity) to sell (review
     2026-11-10, FEE-1: under 10 % local an idle channel was never raised and never lowered
     either — 350k sat stayed at 340 ppm for good beside buyers who paid 150) — isn't new
-    (14 days) and isn't refusing possible demand → **lower the fee**
+    (14 days), isn't sold and isn't refusing possible demand → **lower the fee**
     to win flow back (overrides the curve and floors, except new-channel protection):
     - with a **flow-won anchor** (the ppm at which routing last returned here, remembered
       per channel for 60 days): jump straight to that price — best evidence beats stepping;
@@ -536,7 +570,7 @@ idle).
 
 11. **Clamp + round** to `stepPpm` (rounding never stretches a bounded move, never turns a
     move around and never moves a held fee; a fee at the policy's min or max, or at a floor —
-    a new channel's protected fee, a protect or profit-floor ramp — lands on it exactly: on a
+    a new channel's protected fee, a sold channel's, a protect or profit-floor ramp — lands on it exactly: on a
     25-ppm grid a new channel's 80 rounded to 75). A fee above the max is brought down to it in one move, one below the min up to
     the min (only to it — raises step on from there), and says so (`range: …`). Manual per-channel overrides win here: `exclude` =
     don't touch; `fixed` = the pinned ppm **exactly as set** — outside the policy range, the
@@ -556,7 +590,7 @@ idle).
       changing, it is a pin, a lease promise is broken, or the move is the no-flow rule's own
       (a ratchet step or a jump) or starts from a fee outside the min/max range
     - **asymmetric pacing**: a **raise** waits `max(user cooldown, 72h)` since the last apply
-      (a ramp — protect or profit floor — steps at the user cooldown; the demand ramp and the
+      (a ramp — protect or profit floor — and a sold channel's floor lift at the user cooldown; the demand ramp and the
       drain ramp at `max(user cooldown, 6h)`, at the user cooldown while within a floor ramp's
       reach; a price test like any raise, 72 h); a
       **lowering** steps at most once per `max(24h, user cooldown)` — the idle channel's step
@@ -733,7 +767,7 @@ no longer fits its cap — the budget left has shrunk since the plan, or the con
 promised less. The autopilot's own run doesn't get there that way: a move whose estimated fee
 is more than the budget left waits for the daily budget before any size is tried (below).
 Sources: never a channel younger than 14 days, a private one, one sold through Magma or LSPS1
-in its lease (or one whose Magma lease Amboss still lists as running — a sale the order
+in its lease or the week after it (or one whose Magma lease Amboss still lists as running — a sale the order
 journal never recorded too; the listing is kept on disk, and the close list and a close ask
 Amboss for it again only when the copy is over an hour old), one with any net outflow in 14 days, a top earner or the node's single best
 earner; each gives at most its balance above its own target share + 5 %, and the moves
@@ -742,7 +776,8 @@ target, the next one when no route pays from the one before; a failed source bac
 that target only (cooldown × 2^fails, at most ×8). A refill of ≥ 500k may split over 3 paths
 (the payment carries the invoice's feature bits — without them LND never splits).
 Never a target: a channel bought on Magma while its lease runs (its low local balance is what
-was bought), nor one younger than 30 days that hasn't routed yet. The per-target fail counts
+was bought), nor one younger than 30 days that hasn't routed yet. (A drained sold channel
+nothing routes through is not refilled either; it is not called a close candidate.) The per-target fail counts
 from before the per-pair back-off (0.7.x), never added to since, are dropped on upgrade.
 Runs at most `maxRebalancesPerRun` (the best moves that fit the budget left — a pricey best
 move no longer blocks a cheaper one; a move whose estimated fee no longer fits what is left
@@ -1191,8 +1226,9 @@ parts (`fees.fixed + fees.variable`, when `fees.seller` reads 0) only when they 
 offer's price for the order's size to within a sat; any other amount is left to the operator,
 and an alert names the order and its deadline. An auto-sized offer whose min goes up is priced
 for the window it gets, in the same run (not for the old one, corrected a run later).
-An Accept by hand below the floor needs a second yes. A sold channel opens with a routing fee
-of its own (a new channel's, never above the lease's promise) and its order's tag
+An Accept by hand below the floor needs a second yes. A sold channel opens at the routing fee it
+keeps while it is sold ("What a sold channel charges" in the fee chapter; never above the lease's
+promise — a promised cap of 0 is none, Amboss reads 0 where the offer set none) and with its order's tag
 (`magma:<id>`); a sale whose channel was opened elsewhere takes its outpoint from Amboss and
 LND, so its promise binds it. A service fee that can't be paid is tried for 30 days, about
 daily after the first, before it is given up with an alert.

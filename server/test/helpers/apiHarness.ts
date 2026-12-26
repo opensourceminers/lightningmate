@@ -13,7 +13,8 @@ import { AmbossStore } from "../../src/services/ambossStore.js";
 import { BackupStore } from "../../src/services/backup.js";
 import { EarningsLog } from "../../src/services/earningsLog.js";
 import { LnPlusStore } from "../../src/services/lnplusStore.js";
-import { Lsps1Service } from "../../src/services/lsps1.js";
+import type { Lsps1Service } from "../../src/services/lsps1.js";
+import { lsps1Beside } from "../../src/services/lsps1Wiring.js";
 import { ServiceFeeLedger, lndFeeLightning } from "../../src/services/serviceFee.js";
 import { CapitalLedger } from "../../src/services/capital.js";
 import { FakeLnd } from "./fakeLnd.js";
@@ -101,19 +102,7 @@ export async function startApi(
   const capital = new CapitalLedger();
   const autopilot = new Autopilot(dir, node.lnd, writeLnd, rebalanceLog, overrides, amboss, earnings, serviceFees, lnplus, capital);
   if (!opts.schedulerKicks) suppressSchedulerKicks(autopilot);
-  const lsps1 = new Lsps1Service(
-    dir,
-    node.lnd,
-    writeLnd,
-    settings,
-    () => autopilot.sellCaps(),
-    () => autopilot.magmaOverrides(),
-    () => amboss.getKey(),
-    earnings,
-    serviceFees,
-    undefined,
-    capital,
-  );
+  const lsps1 = lsps1Beside(autopilot, { dataDir: dir, readLnd: node.lnd, writeLnd, settings, amboss, earnings, serviceFees, capital });
   const config: Config = {
     port: 0,
     bindHost: "127.0.0.1",

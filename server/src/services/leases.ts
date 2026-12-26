@@ -1,4 +1,4 @@
-import { fundingHeight, leaseEndHeight, type SoldLease } from "./leaseCaps.js";
+import { fundingHeight, leaseEndHeight, leaseRunning, type SoldLease } from "./leaseCaps.js";
 import type { MagmaPurchase } from "./magmaPurchases.js";
 
 /**
@@ -135,6 +135,53 @@ export function standardChannelId(raw: string | null | undefined): string | null
   const n = BigInt(s);
   if (n <= 0n) return null;
   return `${n >> 40n}x${(n >> 16n) & 0xffffffn}x${n & 0xffffn}`;
+}
+
+/** A sold channel is treated as sold for this long after its lease (about a
+ *  week): a finished Magma lease's channel is closed to sell its coins again,
+ *  and that close may have to wait — for the buyer's node, for lower on-chain
+ *  fees, or for the operator, who closes an LSP sale's (and every one, with
+ *  auto-close off). */
+export const SOLD_AFTER_LEASE_BLOCKS = 1_008;
+
+/** Under which sale a channel stands, and whether its lease still runs. */
+export interface SoldState {
+  source: SoldLease["source"];
+  /** False: the lease is over, by SOLD_AFTER_LEASE_BLOCKS at most. */
+  running: boolean;
+  /** What its order promised about the routing fee isn't known yet
+   *  (SoldLease.promiseUnread). */
+  promiseUnread?: true;
+}
+
+/**
+ * Whether this node sold a channel (Magma, LSP mode) and its lease runs or is
+ * just over — null: not sold, or long over. The one answer the fee engine and
+ * the refills both go by: the coins in such a channel are the buyer's inbound
+ * now and the next sale's after, so they are neither moved elsewhere nor let
+ * go at the price of an idle channel. Before, a sold channel was an ordinary
+ * one the moment its lease ended: with nothing routed through it, its fee fell
+ * to the last price that ever won flow, minutes to days before its close.
+ *
+ * By funding outpoint — or, for a sale only Amboss knows of, by the channel
+ * Amboss names.
+ */
+export function soldState(
+  leases: readonly SoldLease[],
+  channel: { id: string; transactionId: string; transactionVout: number },
+  currentHeight: number,
+): SoldState | null {
+  const outpoint = `${channel.transactionId}:${channel.transactionVout}`;
+  let over: SoldState | null = null;
+  for (const l of leases) {
+    // (Of a sale only Amboss knows of: its funding transaction, where Amboss
+    // names the output too, and always the channel.)
+    if (l.fundingOutpoint !== outpoint && !(l.channelId && standardChannelId(l.channelId) === channel.id)) continue;
+    if (leaseRunning(l, channel.id, currentHeight)) return { source: l.source, running: true, ...(l.promiseUnread ? { promiseUnread: true as const } : {}) };
+    const funded = fundingHeight(channel.id);
+    if (funded !== null && currentHeight < leaseEndHeight(l, funded) + SOLD_AFTER_LEASE_BLOCKS) over = { source: l.source, running: false };
+  }
+  return over;
 }
 
 function measure(

@@ -69,6 +69,10 @@ export const FEE_COOLDOWN_HINT =
 export const MIN_CHANGE_HINT =
   "A fee this close to where the engine is heading — or within 20 % of the fee, whichever is more — is left as it is. Never an idle " +
   "channel's step or jump down, nor a fee brought into Min/Max.";
+/** What "Protect ppm" is for: two kinds of channel whose coins are scarce. */
+export const PROTECT_PPM_HINT =
+  "Where a nearly empty channel that buyers still want is taken, step by step — and the least a channel you sold (Magma, LSP mode) " +
+  "charges until a week after its lease: what others charge into its buyer where that is more, never above Max ppm.";
 const FEE_NUM_FIELDS: { key: NumKey; label: string; hint?: string }[] = [
   { key: "intervalMinutes", label: "Run every (min)" },
   { key: "cooldownMinutes", label: "Fee cooldown (min)", hint: FEE_COOLDOWN_HINT },
@@ -78,7 +82,7 @@ const POLICY_FIELDS: { key: keyof AutopilotState["config"]["policy"]; label: str
   { key: "minPpm", label: "Min ppm (full)" },
   { key: "neutralPpm", label: "Neutral ppm (balanced)", hint: NEUTRAL_PPM_HINT },
   { key: "maxPpm", label: "Max ppm (drained)" },
-  { key: "protectPpm", label: "Protect ppm (drained+wanted)" },
+  { key: "protectPpm", label: "Protect ppm (drained+wanted)", hint: PROTECT_PPM_HINT },
   { key: "baseFeeMsat", label: "Base fee (msat)" },
   { key: "step", label: "Round to" },
   { key: "minChangePpm", label: "Min change", hint: MIN_CHANGE_HINT },
@@ -161,8 +165,10 @@ export const FEE_MOVE_HINT =
   "sats to sell goes back to the last fee that sold — and isn’t raised back to that level for a week, two weeks the second time in " +
   "a row, four the third. " +
   "In one update only: a step back, an idle channel dropping to the price that last won it flow or to the market’s price into its " +
-  "peer, a pinned fee, a new channel’s protected fee, a broken lease promise, and a fee outside Min/Max ppm (a fee below Min goes to " +
-  "Min first, then steps). An idle channel steps down to Min ppm only where it holds more than its target: at its target it steps " +
+  "peer, a pinned fee, a new channel’s protected fee, a sold channel’s price, a broken lease promise, and a fee outside Min/Max ppm " +
+  "(a fee below Min goes to Min first, then steps). A channel you sold (Magma, LSP mode) charges at least what others charge into its " +
+  "buyer, and at least Protect ppm, until a week after its lease — its coins are sold again, so it is never offered cheaper for " +
+  "standing full or idle. An idle channel steps down to Min ppm only where it holds more than its target: at its target it steps " +
   "to Neutral ppm and from there one step a week, and under its target it is not stepped down below Neutral ppm (the drop to the price that last won it flow, or to the market’s, is made there too). “Min change” only skips " +
   "fees already that close to where the engine is heading — never an idle channel’s step or jump down, nor a fee brought into Min/Max. " +
   "“Apply” on the Fees tab applies the engine’s own moves, which the engine then judges as its own; the step-back and the judgement " +

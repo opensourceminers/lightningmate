@@ -866,6 +866,7 @@ export function createApiRouter(
           autopilot.capital.leaseCaps(),
           {},
           autopilot.feeChanges(),
+          autopilot.capital.soldLeases(),
         ),
       );
     }),

@@ -4,7 +4,8 @@ import { buildForwardsReport, readForwardEvents, type ForwardEvent } from "./for
 import type { RebalanceRecord } from "./rebalanceLog.js";
 import type { FeeChangeRecord } from "./feeChangeLog.js";
 import type { ChannelOverride, OverrideMap } from "./overrides.js";
-import { activeCap, capText, clampToCap, type LeaseCap } from "./leaseCaps.js";
+import { activeCap, capText, clampToCap, type LeaseCap, type SoldLease } from "./leaseCaps.js";
+import { soldState, type SoldState } from "./leases.js";
 import { servableDemand, type DemandSignal } from "./htlcTelemetry.js";
 import { peerMarketFees, type MarketRef } from "./suggestions.js";
 
@@ -17,8 +18,8 @@ import { peerMarketFees, type MarketRef } from "./suggestions.js";
  * ratio (its balanced level lowered toward a cheaper market), a velocity
  * modifier from real demand, a conservative node-benchmark nudge, the cost of
  * replacing the outbound of a draining channel, then floors (profit / protect
- * / new-channel), clamp, round, and finally apply-guards that only decide
- * *whether* it would be applied — never the target itself. Every decision is
+ * / new-channel / sold-channel), clamp, round, and finally apply-guards that only
+ * decide *whether* it would be applied — never the target itself. Every decision is
  * explained in `reasons`.
  *
  * Two numbers per channel: the AIM (where the engine wants the fee to end up)
@@ -60,7 +61,8 @@ import { peerMarketFees, type MarketRef } from "./suggestions.js";
  * to the price that last won flow back or to what the market charges into
  * its peer (evidence, not a guess — and nothing is at stake on a channel
  * nobody routes through), a pin (the operator's value), the new-channel
- * floor, a broken lease promise, and a fee outside the policy's min/max.
+ * floor, a sold channel's (soldChannelFee), a broken lease promise, and a fee
+ * outside the policy's min/max.
  * The anti-churn threshold judges the gap between the current fee and the
  * AIM, not the size of one deliberate step: it used to veto the engine's own
  * steps (+20 raise, −30 ratchet, +40 protect at step 10 were all below its
@@ -364,7 +366,7 @@ function recallMarket(lnd: AuthenticatedLnd, fresh: Map<string, MarketRef>, nowM
 }
 
 /** The market references, or none if the graph isn't read within `ms`. */
-function marketWithin(lnd: AuthenticatedLnd, channels: ChannelView[], ms: number): Promise<Map<string, MarketRef>> {
+function marketWithin(lnd: AuthenticatedLnd, channels: { id: string; peerPubkey: string }[], ms: number): Promise<Map<string, MarketRef>> {
   return new Promise((resolve) => {
     const timer = setTimeout(() => resolve(new Map()), ms);
     timer.unref?.();
@@ -381,8 +383,40 @@ function marketWithin(lnd: AuthenticatedLnd, channels: ChannelView[], ms: number
   });
 }
 
+/** What other nodes charge to forward into one node (peerMarketFees), for a
+ *  channel that is only about to open — null without a reference: fewer than
+ *  MARKET_MIN_CHANNELS public channels into it, or the graph not read within
+ *  `ms`. */
+export async function marketInto(lnd: AuthenticatedLnd, pubkey: string, ms = MARKET_WAIT_MS): Promise<number | null> {
+  return (await marketWithin(lnd, [{ id: pubkey, peerPubkey: pubkey }], ms)).get(pubkey)?.intoPeerPpm ?? null;
+}
+
+/**
+ * The least a channel this node sold (Magma, LSP mode) charges for routing
+ * while it is sold (soldState): what other nodes charge into its buyer — the
+ * market's median, on the "Round to" grid — and at least Protect ppm, inside
+ * the policy's Min..Max. It opens at this fee, and the engine never goes
+ * below it.
+ *
+ * Why not the price of an idle channel: until its lease ends the coins in it
+ * wait to be sold again, for ten to a hundred times what a payment brings at
+ * the fees idle channels end at. Before, the engine took a sold channel for
+ * one that nobody routes through and walked it from a new channel's 80 ppm
+ * down to Min ppm — live, 10M and 4.5M sat stood at 25 ppm where others
+ * charge 500 and 240–450 into the same buyers. What such a fee lets go comes
+ * back in through channels that are full already, and is missing for the next
+ * sale: a third one, 726k, was empty six days after it opened — 1.4M sat went
+ * out through it for 141 sat, where the same coins sold again bring over 2,000.
+ */
+export function soldChannelFee(cfg: Pick<FeeRecConfig, "minPpm" | "maxPpm" | "protectPpm" | "stepPpm">, intoBuyerPpm: number | null | undefined): number {
+  const step = Math.max(1, cfg.stepPpm);
+  const market = intoBuyerPpm != null && Number.isFinite(intoBuyerPpm) ? Math.round(intoBuyerPpm / step) * step : 0;
+  return clamp(Math.max(cfg.protectPpm, market), cfg.minPpm, cfg.maxPpm);
+}
+
 export type FeeRecState =
   | "normal"
+  | "sold"
   | "exploring_lower_fee"
   | "protecting_liquidity"
   | "recovering_cost"
@@ -425,6 +459,9 @@ export interface FeeRecMetrics {
   role: ChannelRole;
   isTopEarner: boolean;
   benchmarkComparison: "above" | "median" | "below";
+  /** The least it charges as a channel this node sold (soldChannelFee) — null:
+   *  not sold, or its lease is long over. */
+  soldFloorPpm: number | null;
   /** What other nodes charge to forward into this peer (graph median, ppm). */
   marketPpm: number | null;
   marketSamples: number;
@@ -726,6 +763,13 @@ export function provenLevel(
 const madeByHand = (h: { via?: FeeChangeRecord["via"]; why?: string; pinned?: boolean; engine?: boolean }): boolean =>
   (h.via === "manual" && h.engine !== true) || h.pinned === true || /^pinned to /.test(h.why ?? "");
 
+/** The move that takes a sold channel to the least it charges
+ *  (soldChannelFee): where the fee belongs while it is sold, no try at a
+ *  higher price. So nothing about it is on trial, and no step-back goes behind
+ *  it — taken for a raise that sold nothing, it was undone in one move
+ *  (500 → 25 ppm) the day the channel stopped being sold (review 2026-12-26). */
+const isSoldLift = (h: Pick<FeeChangeRecord, "fromPpm" | "toPpm" | "why">): boolean => h.fromPpm !== null && h.toPpm > h.fromPpm && /^sold: /.test(h.why ?? "");
+
 /** The autopilot's climb to the current fee: its consecutive raises, each
  *  starting where the one before ended. */
 export interface RaiseChain {
@@ -751,7 +795,7 @@ const sortedChanges = (history: readonly ChangeRow[], nowMs: number): (ChangeRow
  * and what sold on the way (review FEE-1: a ramp climbed 80 → 350 ppm in 42
  * hours past buyers who paid up to 150; the step-back knew only the last
  * change, went back one step to 340 and stayed there for months). A raise by
- * hand, a pin or a lease promise is not part of a climb, nor is one older
+ * hand, a pin, a lease promise or a sold channel's floor is not part of a climb, nor is one older
  * than the forwards read (`fromMs`): what sold before it isn't known.
  */
 export function raiseChainOf(
@@ -767,7 +811,7 @@ export function raiseChainOf(
   for (let i = changes.length - 1; i >= 0; i--) {
     const h = changes[i];
     const next = chain[0];
-    const raise = !madeByHand(h) && h.via !== "lease" && h.fromPpm !== null && h.fromPpm > 0 && h.toPpm > h.fromPpm && h.t > fromMs;
+    const raise = !madeByHand(h) && !isSoldLift(h) && h.via !== "lease" && h.fromPpm !== null && h.fromPpm > 0 && h.toPpm > h.fromPpm && h.t > fromMs;
     if (!raise || h.toPpm !== (next ? next.fromPpm : currentPpm)) break;
     chain.unshift(h);
   }
@@ -1352,6 +1396,8 @@ export async function getFeeRecommendations(
   /** The fee changes LightningMate made (FeeChangeLog.all()): each channel's
    *  fee levels, for its proven price and its last raise. */
   feeHistory: readonly FeeChangeRecord[] = [],
+  /** The channels sold on Magma or through LSP mode (capital.soldLeases()). */
+  soldLeases: readonly SoldLease[] = [],
 ): Promise<FeeRecReport> {
   const run = await runFeeEngine(lnd, {
     rebalanceRecords,
@@ -1363,6 +1409,7 @@ export async function getFeeRecommendations(
     leaseCaps,
     signals,
     feeHistory,
+    soldLeases,
   });
   return run.report;
 }
@@ -1380,6 +1427,9 @@ export interface FeeEngineInputs {
   /** The fee changes LightningMate made (FeeChangeLog.all()) — each
    *  channel's fee levels, for its proven price and its last raise. */
   feeHistory?: readonly FeeChangeRecord[];
+  /** The channels this node sold (capital.soldLeases()): while they are sold
+   *  they keep soldChannelFee at least. */
+  soldLeases?: readonly SoldLease[];
 }
 
 /**
@@ -1531,6 +1581,7 @@ export async function runFeeEngine(lnd: AuthenticatedLnd, inputs: FeeEngineInput
         elasticityMod: elasticity.get(ch.id) ?? 1,
         flowAnchor: flowAnchors.get(ch.id),
         leaseCap: activeCap(leaseCaps, { outpoint: `${ch.transactionId}:${ch.transactionVout}`, channelId: ch.id }, currentBlock),
+        sold: soldState(inputs.soldLeases ?? [], ch, currentBlock),
         demand: demand.get(ch.id),
         market: market.get(ch.id)?.ref,
         marketSeenAt: market.get(ch.id)?.seenAt ?? null,
@@ -1669,6 +1720,9 @@ export interface BuildCtx {
   elasticityMod: number;
   flowAnchor: number | undefined;
   leaseCap: (LeaseCap & { untilHeight: number | null }) | null;
+  /** The sale it stands under, its lease running or just over (soldState) —
+   *  null or absent: not sold. */
+  sold?: SoldState | null;
   /** De-noised refusals on this channel (D20), DEMAND_WINDOW_DAYS. */
   demand: DemandSignal | undefined;
   /** What the market charges into this channel's peer. */
@@ -1746,6 +1800,12 @@ export function buildRecommendation(ch: FeeChannel, ctx: BuildCtx): FeeRecommend
   const revenuePpm30d = f30.out > 0 ? Math.round((f30.revenue / f30.out) * 1_000_000) : null;
   const ageDays = channelAgeDays(ch.id, ctx.currentBlock);
   const isNewChan = ageDays != null && ageDays < cfg.newChannelProtectionDays;
+  // A channel this node sold, its lease running or just over (soldState): its
+  // coins are sold again once it closes. It keeps soldChannelFee at least
+  // (the floor below), and none of the rules that offer an idle or a full
+  // channel cheaper apply to it: that it stands full is what a sold channel
+  // does, not a sign that its price is wrong.
+  const leased = ctx.sold ?? null;
   // The refills still in the channel set the profit floor (refillLots).
   const refill = refillFloor(refillLots(ch.id, records, ch.totalSent, ctx.nowMs), cfg.safetyMargin);
   const costBasisPpm = refill?.costPpm ?? null;
@@ -1776,8 +1836,10 @@ export function buildRecommendation(ch: FeeChannel, ctx: BuildCtx): FeeRecommend
   // whatever its age. Quiet and no longer new, it is `idle`: lowered by the
   // no-flow rule. (A new channel has had no time to route; review FEE-7: one
   // 2.9 days old sat at its protected fee and was at Min ppm a day later.)
+  // (Nor is a sold channel ever idle: what it charges at least is no
+  // lowering's to decide.)
   const quiet = f30.forwards === 0 && !inDemand;
-  const idle = quiet && !isNewChan;
+  const idle = quiet && !isNewChan && !leased;
 
   // §6 peer gate — has it routed out (or seen flow) in the gate window?
   // On active routing paths in either direction? A fully-drained channel can't
@@ -1794,6 +1856,11 @@ export function buildRecommendation(ch: FeeChannel, ctx: BuildCtx): FeeRecommend
   const replacementCostPpm = market ? market.intoPeerPpm + (market.peerFeeToUsPpm ?? 0) : null;
   const draining = f30.forwards >= DRAIN_MIN_FORWARDS && netDrain30d >= DRAIN_NET_SHARE;
   const competitivePpm = marketPpm != null ? Math.max(cfg.minPpm, Math.round(marketPpm * MARKET_SHARE)) : null;
+  /** The least a sold channel charges (0: not sold). One whose promise to the
+   *  buyer isn't read yet (a sale only Amboss knows of) is not taken there
+   *  before it is: it could stand above the promise. It is held where it is. */
+  const soldPrice = leased ? soldChannelFee(cfg, marketPpm) : 0;
+  const soldFloor = leased?.promiseUnread ? Math.min(soldPrice, currentPpm) : soldPrice;
 
   // What sold at the fee it charges now, and the change that set it.
   const sold = ctx.soldSinceChange;
@@ -1891,8 +1958,9 @@ export function buildRecommendation(ch: FeeChannel, ctx: BuildCtx): FeeRecommend
   } else if (grossFlow14d >= 0.2 && Math.abs(netDrain14d) < 0.05) {
     winsFlow = true;
     velocityLine = `${VELOCITY_BALANCED} — holding`;
-  } else if (grossFlow14d < 0.01 && ch.localRatio > targetLocalRatio + 0.2 && !inDemand && !isNewChan) {
-    // (Never on a brand-new channel: it has had no time to route.)
+  } else if (grossFlow14d < 0.01 && ch.localRatio > targetLocalRatio + 0.2 && !inDemand && !isNewChan && !leased) {
+    // (Never on a brand-new channel: it has had no time to route. Nor on a
+    // sold one: its liquidity is not idle, it is sold.)
     velocityMod = cfg.exploreLowerModifier;
     exploring = true;
     velocityLine = "idle test: idle outbound liquidity — testing a lower fee";
@@ -1920,7 +1988,7 @@ export function buildRecommendation(ch: FeeChannel, ctx: BuildCtx): FeeRecommend
         }
       }
       benchLine = "benchmark: top-earning channel — preserving fee level";
-    } else if (benchmarkComparison === "below" && ch.localRatio > targetLocalRatio + 0.15 && peerGate === "ok" && !inDemand) {
+    } else if (benchmarkComparison === "below" && ch.localRatio > targetLocalRatio + 0.15 && peerGate === "ok" && !inDemand && !leased) {
       benchMod = 0.95;
       exploring = exploring || velocityMod <= 1;
       benchLine = "benchmark: below node flow average — testing a lower fee";
@@ -1941,7 +2009,7 @@ export function buildRecommendation(ch: FeeChannel, ctx: BuildCtx): FeeRecommend
   const keepsItsPrice = winsFlow || isTopEarner || draining || inDemand;
   let neutral = cfg.neutralPpm;
   let marketLine: string | null = null;
-  if (competitivePpm != null && competitivePpm < neutral && notWinningFlow && !keepsItsPrice) {
+  if (competitivePpm != null && competitivePpm < neutral && notWinningFlow && !keepsItsPrice && !leased) {
     neutral = competitivePpm;
     marketLine = `market: other nodes charge ~${marketPpm} ppm into this peer${seen} — balanced level ${cfg.neutralPpm}→${neutral} ppm to compete`;
     reasons.push(marketLine);
@@ -2104,12 +2172,12 @@ export function buildRecommendation(ch: FeeChannel, ctx: BuildCtx): FeeRecommend
 
   // Its last change, when that is a raise the autopilot made to the fee it
   // has now: not one set by hand (a manual apply, a pin) or one whose "from"
-  // wasn't known (recorded as 0, it read as a raise from 0), nor while a pin
-  // or an exclusion holds the fee.
+  // wasn't known (recorded as 0, it read as a raise from 0), nor a sold
+  // channel's floor (isSoldLift), nor while a pin or an exclusion holds the fee.
   const lc = ctx.lastChange;
   const byHand = !!lc && madeByHand(lc);
   const manualNow = ctx.override?.mode === "exclude" || (ctx.override?.mode === "fixed" && Number.isFinite(ctx.override.fixedPpm));
-  const raisedFrom = lc && !byHand && lc.fromPpm !== null && lc.fromPpm > 0 && lc.toPpm > lc.fromPpm && lc.toPpm === currentPpm ? lc.fromPpm : null;
+  const raisedFrom = lc && !byHand && !isSoldLift(lc) && lc.fromPpm !== null && lc.fromPpm > 0 && lc.toPpm > lc.fromPpm && lc.toPpm === currentPpm ? lc.fromPpm : null;
   const raisedMs = lc && raisedFrom !== null ? Date.parse(lc.at) : NaN;
 
   // A fee that sells is not lowered (review FEE-2). The curve lowered 30 ppm
@@ -2139,7 +2207,8 @@ export function buildRecommendation(ch: FeeChannel, ctx: BuildCtx): FeeRecommend
   // in the last 7 — over the days the fee stood at this one or lower: on the
   // days of a higher fee, a price test's, it sold less because of that fee),
   // or at what it sells a day it would need more than SPARE_SELL_DAYS days to
-  // sell what it holds over its target.
+  // sell what it holds over its target. (A sold channel has nothing to spare:
+  // what it holds is sold again after its lease, for more.)
   //
   // Nor is a fee the autopilot raised to lowered by the curve in its first
   // RAISE_TRIAL_DAYS days: what sells at it decides — the step-back takes it
@@ -2190,7 +2259,7 @@ export function buildRecommendation(ch: FeeChannel, ctx: BuildCtx): FeeRecommend
   const takesInMore = !!atFee && atFee.d14.inn - atFee.d14.out > inflowTolerance + saleSize && atFee.d7.inn > atFee.d7.out;
   const soldPerDay = recent ? recent.d14.out / 14 : 0;
   const slowSeller = !!recent && spareSats > soldPerDay * SPARE_SELL_DAYS;
-  const spareToSell = overTarget && (takesInMore || slowSeller);
+  const spareToSell = overTarget && !leased && (takesInMore || slowSeller);
   // Set when this hold kept the fee (a lowering another line claimed is then
   // taken back to its fact).
   let heldSelling = false;
@@ -2328,7 +2397,8 @@ export function buildRecommendation(ch: FeeChannel, ctx: BuildCtx): FeeRecommend
   // curve aims at the balanced level whatever sells, and a channel that isn't
   // below its target and doesn't drain is never raised. Where it sells daily
   // (PROBE_WEEK_SALES sales in the last week, SELLS_HERE_SALES of them at this
-  // fee), holds no more than its target, no measurement says higher fees cost
+  // fee), holds no more than its target (or is sold: what it keeps is sold
+  // again), no measurement says higher fees cost
   // flow here, and no rule raises it (the aim is at the fee, or nearer than
   // the anti-churn threshold lets a move be), it tries a fee PROBE_SHARE
   // higher — at least one grid step, at the ordinary raise's pace. The
@@ -2451,7 +2521,7 @@ export function buildRecommendation(ch: FeeChannel, ctx: BuildCtx): FeeRecommend
     watched &&
     sellsAtFee &&
     weekSales >= PROBE_WEEK_SALES &&
-    !overTarget &&
+    (!overTarget || !!leased) &&
     ctx.elasticityMod >= 1 &&
     !manualNow &&
     currentPpm >= cfg.minPpm &&
@@ -2631,7 +2701,16 @@ export function buildRecommendation(ch: FeeChannel, ctx: BuildCtx): FeeRecommend
   const climbTo = climb ? (climb.soldPpm ?? climb.basePpm) : raisedFrom;
   const holdNew = ageDays != null && ageDays < cfg.newChannelProtectionDays && f30.forwards < 3 ? newChannelMinPpm : 0;
   const holdProfit = profitFloorPpm != null && refill && !quiet ? profitFloorPpm : 0;
-  const heldAt = Math.max(cfg.minPpm, holdNew, holdProfit);
+  const heldAt = Math.max(cfg.minPpm, holdNew, holdProfit, soldFloor);
+  /** The floor a step-back stops at, in words (null: none stands at `ppm`). */
+  const floorName = (ppm: number): string | null =>
+    ppm === soldFloor
+      ? "the least a channel you sold charges"
+      : ppm === holdProfit
+        ? "its profit floor, what its refills cost"
+        : ppm === holdNew
+          ? "a new channel's protected fee"
+          : null;
   // (At or above this fee, the proven level or a floor leaves nothing below
   // it: none.)
   const backTo = climbTo !== null ? Math.max(climbTo, proven?.ppm ?? 0, heldAt) : null;
@@ -2658,17 +2737,14 @@ export function buildRecommendation(ch: FeeChannel, ctx: BuildCtx): FeeRecommend
     const where =
       proven && backTo === proven.ppm
         ? `the last price that sold ${proven.sales} times`
-        : backTo === holdProfit
-          ? "its profit floor, what its refills cost"
-          : backTo === holdNew
-            ? "a new channel's protected fee"
-            : climb && climb.soldPpm !== null && backTo === climb.soldPpm
-              ? "the highest price of this climb that sold"
-              : backTo === climbTo
-                ? steps > 1
-                  ? `its fee before these ${steps} raises`
-                  : "its fee before that raise"
-                : "the policy's min";
+        : (floorName(backTo) ??
+          (climb && climb.soldPpm !== null && backTo === climb.soldPpm
+            ? "the highest price of this climb that sold"
+            : backTo === climbTo
+              ? steps > 1
+                ? `its fee before these ${steps} raises`
+                : "its fee before that raise"
+              : "the policy's min"));
     stepBackLine = claim(`${fact}${selling}, with ${satsShort(sellable)} to sell — back to ${backTo} ppm, ${where}`, fact, -1);
     if (unsoldLine) dropLine(unsoldLine);
     unsoldLine = null;
@@ -2718,11 +2794,7 @@ export function buildRecommendation(ch: FeeChannel, ctx: BuildCtx): FeeRecommend
           : anchor.tests > 1
             ? "its fee before these tests"
             : "its fee before the test"
-        : climbBackTo === holdProfit
-          ? "its profit floor, what its refills cost"
-          : climbBackTo === holdNew
-            ? "a new channel's protected fee"
-            : "the policy's min";
+        : (floorName(climbBackTo) ?? "the policy's min");
     if (stepBackLine) dropLine(stepBackLine);
     stepBackLine = claim(`${fact} — back to ${climbBackTo} ppm, ${where}`, fact, -1);
     if (unsoldLine) dropLine(unsoldLine);
@@ -2765,11 +2837,7 @@ export function buildRecommendation(ch: FeeChannel, ctx: BuildCtx): FeeRecommend
     const where =
       lessBackTo === raisedFrom
         ? "its fee before the test"
-        : lessBackTo === holdProfit
-          ? "its profit floor, what its refills cost"
-          : lessBackTo === holdNew
-            ? "a new channel's protected fee"
-            : "the policy's min";
+        : (floorName(lessBackTo) ?? "the policy's min");
     stepBackLine = claim(`${fact} — back to ${lessBackTo} ppm, ${where}`, fact, -1);
     if (backCapLine) dropLine(backCapLine);
     backCapLine = null;
@@ -2803,7 +2871,49 @@ export function buildRecommendation(ch: FeeChannel, ctx: BuildCtx): FeeRecommend
   // The highest floor the aim keeps (rounding never takes the aim under it).
   let aimFloor = 0;
   let aimCeiling = cfg.maxPpm;
-  if (ageDays != null && ageDays < cfg.newChannelProtectionDays && f30.forwards < 3) {
+  // A sold channel's floor lifts the fee this move (its pacing, below).
+  let soldLift = false;
+  if (leased) {
+    // A sold channel's coins are sold again once its lease is over: nothing
+    // here lets them go for less than others charge into its buyer, nor for
+    // less than Protect ppm (soldChannelFee). Like the new channel's fee it
+    // lifts at once, sold or not at the fee before, and it is where every
+    // lowering stops. (At least the new channel's own fee, unless Protect ppm
+    // is set below that.)
+    aimFloor = soldFloor;
+    hardFloor = soldFloor;
+    if (soldFloor > target) {
+      const others = marketPpm === null ? null : `others charge ~${marketPpm} ppm into its buyer${seen}`;
+      // (Protect ppm set below Min ppm: Min is what counts.)
+      const least = cfg.protectPpm < cfg.minPpm ? "your Min ppm" : "your Protect ppm";
+      const from =
+        others === null
+          ? `${least} (too few public channels into its buyer to compare with)`
+          : marketPpm! > cfg.maxPpm
+            ? `your Max ppm (${others})`
+            : soldFloor === protectPpm
+              ? `${least} (${others})`
+              : `what others charge into its buyer${seen}`;
+      const line =
+        soldFloor < soldPrice
+          ? `sold: held at ${soldFloor} ppm — the fee its order promised the buyer isn't read from Amboss yet; once it is, it goes to at least ${soldPrice} ppm, within that promise`
+          : `sold: at least ${soldFloor} ppm ${leased.running ? "while its lease runs" : "for a week after its lease"} — ${from}: ` +
+            "its coins are sold again after the lease, and what goes out cheaply is missing then";
+      const fact = leased.running ? "sold: its lease is running" : "sold: its lease ended less than a week ago";
+      target = soldFloor;
+      aim = Math.max(aim, soldFloor);
+      if (soldFloor > currentPpm) {
+        kind = "floor";
+        hiLimit = Infinity;
+        soldLift = true;
+        dominant(claim(line, fact));
+      } else {
+        reasons.push(claim(line, fact));
+      }
+    }
+    exploring = false;
+  }
+  if (ageDays != null && ageDays < cfg.newChannelProtectionDays && f30.forwards < 3 && newChannelMinPpm > soldFloor) {
     // Its protected fee holds whether or not it binds this move: rounding
     // never takes a new channel under it (an aim of exactly 80 rounded to 75
     // on a 25-ppm grid).
@@ -2885,7 +2995,11 @@ export function buildRecommendation(ch: FeeChannel, ctx: BuildCtx): FeeRecommend
   // Below Protect ppm the ramp also stops at the step-back's memory: the
   // price nobody bought at is not ramped back to under another name.
   const memoryBinds = protects && protectEvidence && currentPpm < protectPpm && memoryCap < protectPpm;
-  if (protects && currentPpm < protectPpm && !protectEvidence) {
+  if (protects && soldFloor >= protectPpm) {
+    // (A sold channel's own floor holds it there already, in one move.)
+    floored = "protecting_liquidity";
+    reasons.push(protectFact);
+  } else if (protects && currentPpm < protectPpm && !protectEvidence) {
     if (!unsoldLine)
       reasons.push(
         `protect: drained (${Math.round(ch.localRatio * 100)}% local), but nothing sold at ${currentPpm} ppm since it was set${setAgo} — not ramped toward ${protectPpm} ppm before a sale`,
@@ -3177,7 +3291,9 @@ export function buildRecommendation(ch: FeeChannel, ctx: BuildCtx): FeeRecommend
     }
   } else if (kind === "probe" && targetPpm > currentPpm) {
     const n = sold?.forwards ?? 0;
-    const fact = `price test: it sells at ${currentPpm} ppm (${n} sales ${soldSpan}, ${weekSales} in the last 7 days) and holds no more than its target`;
+    const fact =
+      `price test: it sells at ${currentPpm} ppm (${n} sales ${soldSpan}, ${weekSales} in the last 7 days) and ` +
+      (overTarget && leased ? "what it keeps is sold again" : "holds no more than its target");
     dominant(
       claim(
         `${fact} — trying ${targetPpm} ppm: taken back if nothing sells at it in ${STEP_BACK_AFTER_HOURS} h, or if it earns less in its first ${PROBE_JUDGE_AFTER_HOURS} h than the ${PROBE_JUDGE_AFTER_HOURS} h before it earned at ${currentPpm} ppm`,
@@ -3208,7 +3324,7 @@ export function buildRecommendation(ch: FeeChannel, ctx: BuildCtx): FeeRecommend
     // raising a channel below its target ratio — review 3: that read
     // "demand: … not treated as idle"), and a binding floor (protect) stays
     // the dominant reason. A new channel is never idle (its floor leads).
-    const keptFromIdle = f30.forwards === 0 && !isNewChan && floored === null;
+    const keptFromIdle = f30.forwards === 0 && !isNewChan && !leased && floored === null;
     if (keptFromIdle && targetPpm === currentPpm) dominant(`${line}; not treated as idle`);
     else reasons.push(keptFromIdle ? `${line}; not treated as idle` : line);
   }
@@ -3377,6 +3493,9 @@ export function buildRecommendation(ch: FeeChannel, ctx: BuildCtx): FeeRecommend
   let state: FeeRecState = "normal";
   if (floored === "protecting_liquidity") state = "protecting_liquidity";
   else if (floored === "recovering_cost") state = "recovering_cost";
+  // (Never a close candidate: closing a sold channel early breaks its lease,
+  // and after the lease rules of its own close it or keep it.)
+  else if (leased) state = "sold";
   // Only once it has had its 30 days (review: six blocks after an open it
   // read "close candidate: idle with a weak peer — consider closing").
   else if (grossFlow30d < 0.005 && peerGate === "weak" && (ageDays == null || ageDays >= CLOSE_CANDIDATE_MIN_DAYS)) state = "close_candidate";
@@ -3442,8 +3561,10 @@ export function buildRecommendation(ch: FeeChannel, ctx: BuildCtx): FeeRecommend
       // Up to a floor whose own ramp lifts the fee this move, it keeps that
       // ramp's cadence (the operator's, when shorter: review — a 1 h cadence
       // took 3 h to protectPpm before, 12 h with the ramp in the way).
+      // A sold channel's floor lifts at the operator's cadence too: it is
+      // where the fee belongs, not a try at a higher one.
       const limitH = isRaise
-        ? kind === "ramp"
+        ? kind === "ramp" || (kind === "floor" && soldLift)
           ? ctx.cooldown.cooldownHours
           : kind === "demand"
             ? targetPpm <= floorRampTo
@@ -3521,6 +3642,7 @@ export function buildRecommendation(ch: FeeChannel, ctx: BuildCtx): FeeRecommend
       role: ch.role,
       isTopEarner,
       benchmarkComparison,
+      soldFloorPpm: leased ? soldFloor : null,
       marketPpm,
       marketSamples: market?.samples ?? 0,
       marketSeenAt: market && ctx.marketSeenAt != null ? new Date(ctx.marketSeenAt).toISOString() : null,

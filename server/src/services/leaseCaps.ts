@@ -43,8 +43,10 @@ export function offerFeeCaps(policy: { maxPpm: number; baseFeeMsat: number }): O
 
 /** A channel this node sold with a routing-fee promise. */
 export interface LeaseCap {
-  /** "txid:vout" of the sold channel. */
+  /** "txid:vout" of the sold channel ("" where only `channelId` is known). */
   fundingOutpoint: string;
+  /** The channel ("BLOCKxTXxOUT"), for a sale only Amboss knows of. */
+  channelId?: string;
   source: "magma" | "lsps1";
   orderId: string;
   feeRateCapPpm: number;
@@ -58,11 +60,39 @@ export interface LeaseCap {
 }
 
 /**
- * A promise from an order's locked terms, or null when the order locked none.
- * A fee-rate cap of 0 (or none) means no promise: Amboss reads 0 for orders on
- * offers that set no caps, and clamping a sold channel to 0 ppm would route
- * for free — never what anyone promised.
+ * What an order's locked terms cap its channel's routing fees at, or null when
+ * the order locked none. A fee-rate cap of 0 (or none) means no promise: Amboss
+ * reads 0 for orders on offers that set no caps, and clamping a sold channel to
+ * 0 ppm would route for free — never what anyone promised.
  */
+export function promisedCaps(o: {
+  feeRateCapPpm: number | null | undefined;
+  baseFeeCapSats: number | null | undefined;
+}): Pick<LeaseCap, "feeRateCapPpm" | "baseFeeCapMsat"> | null {
+  const rate = Math.floor(Number(o.feeRateCapPpm));
+  if (!Number.isFinite(rate) || rate <= 0) return null;
+  // (None on the order is no cap on the base fee, not a cap of 0.)
+  const base = o.baseFeeCapSats == null ? NaN : Number(o.baseFeeCapSats);
+  return {
+    feeRateCapPpm: rate,
+    baseFeeCapMsat: Number.isFinite(base) && base >= 0 ? Math.floor(base * 1000) : Number.MAX_SAFE_INTEGER,
+  };
+}
+
+/** The routing fee a sold channel opens with: `start`, within what its order
+ *  promised. (An order without caps opened at 0 ppm before: its cap reads 0,
+ *  and only the fee autopilot, where it was on, ever raised that.) */
+export function openingFee(
+  start: { feeRatePpm: number; baseFeeMsat: number },
+  order: Parameters<typeof promisedCaps>[0],
+): { routingFeePpm: number; routingBaseFeeMsat: number } {
+  const caps = promisedCaps(order);
+  const fee = caps ? clampToCap(start, caps) : start;
+  return { routingFeePpm: fee.feeRatePpm, routingBaseFeeMsat: fee.baseFeeMsat };
+}
+
+/** A promise from an order's locked terms (promisedCaps), or null when the
+ *  order locked none. */
 export function leaseCapFrom(o: {
   fundingOutpoint: string | null | undefined;
   source: LeaseCap["source"];
@@ -71,17 +101,14 @@ export function leaseCapFrom(o: {
   baseFeeCapSats: number | null | undefined;
   leaseBlocks: number | null | undefined;
 }): LeaseCap | null {
-  if (!o.fundingOutpoint) return null;
-  const rate = Number(o.feeRateCapPpm);
-  if (!Number.isFinite(rate) || rate <= 0) return null;
-  const base = Number(o.baseFeeCapSats);
+  const caps = o.fundingOutpoint ? promisedCaps(o) : null;
+  if (!o.fundingOutpoint || !caps) return null;
   const blocks = Number(o.leaseBlocks);
   return {
     fundingOutpoint: o.fundingOutpoint,
     source: o.source,
     orderId: o.orderId,
-    feeRateCapPpm: Math.floor(rate),
-    baseFeeCapMsat: Number.isFinite(base) && base >= 0 ? Math.floor(base * 1000) : Number.MAX_SAFE_INTEGER,
+    ...caps,
     // No lease length on record: the shortest standard lease (30 days).
     leaseBlocks: Number.isFinite(blocks) && blocks > 0 ? Math.floor(blocks) : 4_320,
   };
@@ -123,7 +150,7 @@ export function activeCap(
   let found: (LeaseCap & { untilHeight: number | null }) | null = null;
   const funded = fundingHeight(channel.channelId);
   for (const c of caps) {
-    if (c.fundingOutpoint !== channel.outpoint) continue;
+    if (c.fundingOutpoint !== channel.outpoint && !(c.channelId && c.channelId === channel.channelId)) continue;
     let untilHeight = funded === null ? null : leaseEndHeight(c, funded);
     if (untilHeight !== null && currentHeight > 0 && currentHeight >= untilHeight) {
       // Over by its own count — unless Amboss still lists the lease running
@@ -164,6 +191,10 @@ export interface SoldLease {
   /** The channel as Amboss names it ("BLOCKxTXxOUT" or its number) — for a
    *  sale this node's journal never recorded. */
   channelId?: string;
+  /** Its order — what it promised about the routing fee, how long the lease
+   *  is — hasn't been read from Amboss yet: the fee autopilot doesn't raise
+   *  its fee before that. */
+  promiseUnread?: true;
 }
 
 /** Whether a sold channel is still inside its lease — measured as the fee

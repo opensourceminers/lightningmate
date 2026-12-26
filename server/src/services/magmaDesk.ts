@@ -54,8 +54,9 @@ import type { EarningsLog } from "./earningsLog.js";
 import type { ServiceFeeLedger } from "./serviceFee.js";
 import { errorText } from "./errorText.js";
 import { getOwnPubkey } from "./node.js";
-import { fundingHeight, leaseEndHeight, type SoldLease } from "./leaseCaps.js";
+import { fundingHeight, leaseEndHeight, openingFee, promisedCaps, type LeaseCap, type SoldLease } from "./leaseCaps.js";
 import { standardChannelId } from "./leases.js";
+import { DEFAULT_LEASE_BLOCKS } from "./magmaHistory.js";
 import { orderFeeSat } from "./magmaRecommend.js";
 import { OPEN_TX_VBYTES } from "./nodeEconomics.js";
 
@@ -458,11 +459,51 @@ export interface AmbossRunningLease {
   channelId: string;
 }
 
-/** magma-amboss-leases.json: the last such listing, and when it was made. */
+/** What the order of a sale only Amboss knows of says, read from it once: the
+ *  channel, how long the lease is, and what it promised about the fee. */
+interface AmbossSaleTerms {
+  channelId: string;
+  /** "txid:vout" — null where Amboss names no output. */
+  point: string | null;
+  leaseBlocks: number;
+  feeRateCapPpm: number | null;
+  baseFeeCapSats: number | null;
+  /** When a listing last had its lease running. */
+  seenAt: string;
+}
+
+/** magma-amboss-leases.json: the last such listing, when it was made, and the
+ *  terms read of the sales only Amboss knows of (by order). */
 interface AmbossLeasesFile {
   at: string | null;
   leases: AmbossRunningLease[];
+  terms?: Record<string, AmbossSaleTerms>;
 }
+
+/** A listing of running leases older than this says nothing any more (no
+ *  Amboss key since, say): each lease is then judged by its own length. */
+const AMBOSS_LISTING_TRUST_MS = 30 * 86_400_000;
+/** The terms of a sale whose lease no listing has running are kept this long:
+ *  through the week in which its channel still counts as sold. */
+const AMBOSS_TERMS_KEEP_MS = 14 * 86_400_000;
+/** Orders read for their terms in one go, at most. */
+const AMBOSS_TERMS_PER_PASS = 10;
+
+const isSaleTerms = (t: unknown): t is AmbossSaleTerms => {
+  const x = t as Partial<AmbossSaleTerms> | null;
+  const numOrNull = (n: unknown) => n === null || (typeof n === "number" && Number.isFinite(n));
+  return (
+    !!x &&
+    typeof x === "object" &&
+    typeof x.channelId === "string" &&
+    (x.point === null || typeof x.point === "string") &&
+    typeof x.leaseBlocks === "number" &&
+    x.leaseBlocks > 0 &&
+    numOrNull(x.feeRateCapPpm) &&
+    numOrNull(x.baseFeeCapSats) &&
+    typeof x.seenAt === "string"
+  );
+};
 
 export type SellActionKind =
   | "accept"
@@ -540,10 +581,10 @@ export interface MagmaDeskDeps {
    *  parts — fees.seller read 0 — must be one of them for the order's size.
    *  Without it, the lane bills no such order. */
   offerPrices?: () => Array<{ feeRatePpm: number; baseFeeSats: number }>;
-  /** The routing fee a new channel starts with (Autopilot.initialRoutingFee):
-   *  a sold channel's too, within what its lease promised. Without it, LND's
+  /** The routing fee a channel sold to this buyer opens with
+   *  (Autopilot.soldRoutingFee), before the lease's promise. Without it, LND's
    *  own default. */
-  initialRoutingFee?: () => { feeRatePpm: number; baseFeeMsat: number };
+  soldRoutingFee?: (buyerPubkey: string) => Promise<{ feeRatePpm: number; baseFeeMsat: number }>;
 }
 
 /** A finished lease's channel with less than this share of its capacity on
@@ -962,6 +1003,10 @@ export class MagmaDesk {
   private ambossLeases: AmbossRunningLease[] = [];
   private ambossLeasesAt = 0;
   private ambossLeasesSavedAt = 0;
+  /** What the orders of sales only Amboss knows of say (learnSaleTerms). */
+  private readonly ambossTerms = new Map<string, AmbossSaleTerms>();
+  private termsReading = false;
+  private termsFailedAt = 0;
   private ambossLeasesTriedAt = 0;
   private ambossLeasesRefresh: Promise<void> | null = null;
   private readonly ambossLeasesStore: JsonStore<AmbossLeasesFile>;
@@ -1012,6 +1057,7 @@ export class MagmaDesk {
       );
       this.ambossLeasesAt = keptAt;
       this.ambossLeasesSavedAt = keptAt;
+      for (const [id, t] of Object.entries(kept.terms ?? {})) if (isSaleTerms(t)) this.ambossTerms.set(id, t);
     }
     deps.capital.register("magma", {
       // Each accepted order's open will be checked against the sell reserve.
@@ -1022,7 +1068,7 @@ export class MagmaDesk {
       // promise and the rebalancer's hands-off alike — whatever the
       // journal's own count says (review of P4: only the close protections
       // took Amboss's word).
-      leaseCaps: () => this.markRunningOnAmboss(this.journal.leaseCaps()),
+      leaseCaps: () => this.leaseCapsWithAmboss(),
       soldLeases: () => this.soldLeasesWithAmboss(),
     });
   }
@@ -1030,8 +1076,14 @@ export class MagmaDesk {
   /** The journal's sale records, each marked when Amboss's last listing has
    *  its lease running. */
   private markRunningOnAmboss<T extends { orderId: string }>(items: T[]): (T & { ambossRunning?: boolean })[] {
-    const running = new Set(this.ambossLeases.map((l) => l.orderId));
+    const running = new Set(this.listedRunning().map((l) => l.orderId));
     return items.map((i) => (running.has(i.orderId) ? { ...i, ambossRunning: true } : i));
+  }
+
+  /** The leases Amboss's last listing had running — none once that listing is
+   *  too old to go by. */
+  private listedRunning(): AmbossRunningLease[] {
+    return Date.now() - this.ambossLeasesAt < AMBOSS_LISTING_TRUST_MS ? this.ambossLeases : [];
   }
 
   /** Every channel sold on Magma whose lease may run: the journal's, marked
@@ -1039,11 +1091,85 @@ export class MagmaDesk {
    *  journal existed, or with another tool), by the channel Amboss names. */
   private soldLeasesWithAmboss(): SoldLease[] {
     const own = this.markRunningOnAmboss(this.journal.soldLeases());
-    const known = new Set(own.map((l) => l.orderId));
-    const onlyAmboss = this.ambossLeases
-      .filter((l) => !known.has(l.orderId))
-      .map((l): SoldLease => ({ fundingOutpoint: "", source: "magma", orderId: l.orderId, leaseBlocks: 0, ambossRunning: true, channelId: l.channelId }));
-    return [...own, ...onlyAmboss];
+    return [...own, ...this.salesOnlyAmbossKnows()];
+  }
+
+  /** The sales only Amboss knows of: with their order's terms once those are
+   *  read (learnSaleTerms) — then also for the time after the lease — and
+   *  before that as running, their promise unknown. Before (review
+   *  2026-12-26), nothing knew their promise: such a channel's fee could be
+   *  taken above it. */
+  private salesOnlyAmbossKnows(): SoldLease[] {
+    const known = new Set(this.journal.soldLeases().map((l) => l.orderId));
+    const running = new Map(this.listedRunning().map((l) => [l.orderId, l.channelId]));
+    const ids = new Set([...running.keys(), ...this.ambossTerms.keys()]);
+    const out: SoldLease[] = [];
+    for (const orderId of ids) {
+      if (known.has(orderId)) continue;
+      const terms = this.ambossTerms.get(orderId);
+      const listed = running.has(orderId);
+      out.push(
+        terms
+          ? { fundingOutpoint: terms.point ?? "", source: "magma", orderId, leaseBlocks: terms.leaseBlocks, channelId: terms.channelId, ...(listed ? { ambossRunning: true } : {}) }
+          : { fundingOutpoint: "", source: "magma", orderId, leaseBlocks: 0, ambossRunning: true, channelId: running.get(orderId), promiseUnread: true },
+      );
+    }
+    return out;
+  }
+
+  /** The routing-fee promises of every channel sold on Magma: the journal's,
+   *  and those of the sales only Amboss knows of. */
+  private leaseCapsWithAmboss(): LeaseCap[] {
+    const own: LeaseCap[] = this.markRunningOnAmboss(this.journal.leaseCaps());
+    for (const l of this.salesOnlyAmbossKnows()) {
+      const terms = this.ambossTerms.get(l.orderId);
+      const caps = terms ? promisedCaps(terms) : null;
+      if (!caps) continue;
+      own.push({
+        fundingOutpoint: l.fundingOutpoint,
+        channelId: standardChannelId(l.channelId) ?? undefined,
+        source: "magma",
+        orderId: l.orderId,
+        ...caps,
+        leaseBlocks: l.leaseBlocks,
+        ...(l.ambossRunning ? { ambossRunning: true } : {}),
+      });
+    }
+    return own;
+  }
+
+  /**
+   * Read, once each, the orders of the running leases this node's journal
+   * doesn't have: what they promised about the fee, how long the lease is,
+   * which channel. In the background, after a listing (nothing waits for it);
+   * one that can't be read is asked for again after a later listing.
+   */
+  private async learnSaleTerms(): Promise<void> {
+    if (this.termsReading || this.stopping || Date.now() - this.termsFailedAt < AMBOSS_LEASES_RETRY_MS) return;
+    const known = new Set(this.journal.soldLeases().map((l) => l.orderId));
+    const missing = this.ambossLeases.filter((l) => !known.has(l.orderId) && !this.ambossTerms.has(l.orderId)).slice(0, AMBOSS_TERMS_PER_PASS);
+    if (missing.length === 0) return;
+    this.termsReading = true;
+    try {
+      for (const l of missing) {
+        if (this.stopping) break;
+        const sale = await this.ambossSale(this.deps.amboss.getKey(), l.orderId);
+        this.ambossTerms.set(l.orderId, {
+          channelId: l.channelId,
+          point: /^[0-9a-f]{64}:\d+$/.test(sale.transactionId ?? "") ? sale.transactionId : null,
+          leaseBlocks: sale.promises.minBlockLength > 0 ? sale.promises.minBlockLength : DEFAULT_LEASE_BLOCKS,
+          feeRateCapPpm: sale.promises.feeRateCapPpm,
+          baseFeeCapSats: sale.promises.baseFeeCapSats,
+          seenAt: new Date().toISOString(),
+        });
+        this.saveAmbossLeases();
+      }
+    } catch (err) {
+      this.termsFailedAt = Date.now();
+      console.warn(`[magma] the terms of a sale from before this app's records couldn't be read (${errorText(err)}) — asked again in a few minutes; its channel's fee isn't raised until then`);
+    } finally {
+      this.termsReading = false;
+    }
   }
 
   // ── lifecycle ──────────────────────────────────────────────────────────────
@@ -3471,6 +3597,9 @@ export class MagmaDesk {
       return failed.map((a) => ({ ...a, error: BUYER_AWAY }));
     }
     if (this.halted()) return [{ ...base, ok: false, error: this.stopping ? "shutting down" : "the lane's pass was given up" }];
+    // The routing fee it opens with — asked for here, outside the on-chain
+    // mutex: the network graph behind it may have to be read first.
+    const routing = await this.startingRoutingFee(entry);
     // Never a second channel (review 2026-11-10, LANE-10): the order as
     // Amboss has it NOW. It was read at the start of this pass (or click);
     // the fee and the dial came since, and the operator may have opened the
@@ -3532,11 +3661,11 @@ export class MagmaDesk {
         localTokens: entry.sizeSats,
         isPrivate: entry.isPrivate,
         // Its order's tag — what finds it again (findOurOpen) — and a routing
-        // fee from the start: a new channel's, within the lease's promise
+        // fee from the start: a sold channel's, within the lease's promise
         // (review 2026-10-25: LND's default 1 sat + 1 ppm until something
         // set a fee — forever, with fee automation off).
         description: saleTag("magma", entry.orderId),
-        ...this.startingRoutingFee(entry),
+        ...routing,
         ...(fee.feeRate ? { feeRate: fee.feeRate } : {}),
       });
       if (res.ok && res.transactionId) {
@@ -4010,17 +4139,11 @@ export class MagmaDesk {
     return found?.outpoint ?? null;
   }
 
-  /** The routing fee a sold channel opens with: a new channel's
-   *  (deps.initialRoutingFee), never above what its lease promised. */
-  private startingRoutingFee(entry: MagmaJournalEntry): { routingFeePpm?: number; routingBaseFeeMsat?: number } {
-    const start = this.deps.initialRoutingFee?.();
-    if (!start) return {};
-    const capPpm = entry.feeRateCapPpm;
-    const capBaseMsat = entry.baseFeeCapSats !== null ? entry.baseFeeCapSats * 1000 : null;
-    return {
-      routingFeePpm: capPpm !== null && capPpm >= 0 ? Math.min(start.feeRatePpm, capPpm) : start.feeRatePpm,
-      routingBaseFeeMsat: capBaseMsat !== null && capBaseMsat >= 0 ? Math.min(start.baseFeeMsat, capBaseMsat) : start.baseFeeMsat,
-    };
+  /** The routing fee a sold channel opens with (deps.soldRoutingFee), never
+   *  above what its lease promised. */
+  private async startingRoutingFee(entry: MagmaJournalEntry): Promise<{ routingFeePpm?: number; routingBaseFeeMsat?: number }> {
+    const start = await this.deps.soldRoutingFee?.(entry.buyerPubkey);
+    return start ? openingFee(start, entry) : {};
   }
 
   /**
@@ -5330,13 +5453,28 @@ export class MagmaDesk {
    *  is after a restart). */
   private keepAmbossLeases(leases: AmbossRunningLease[]): void {
     const nowMs = Date.now();
-    const changed = JSON.stringify(leases) !== JSON.stringify(this.ambossLeases);
+    let changed = JSON.stringify(leases) !== JSON.stringify(this.ambossLeases);
     this.ambossLeases = leases;
     this.ambossLeasesAt = nowMs;
-    if (changed || nowMs - this.ambossLeasesSavedAt >= AMBOSS_LEASES_MAX_AGE_MS / 2) {
-      this.ambossLeasesStore.write({ at: new Date(nowMs).toISOString(), leases });
-      this.ambossLeasesSavedAt = nowMs;
+    const listed = new Set(leases.map((l) => l.orderId));
+    for (const [id, t] of this.ambossTerms) {
+      if (listed.has(id)) t.seenAt = new Date(nowMs).toISOString();
+      else if (nowMs - Date.parse(t.seenAt) > AMBOSS_TERMS_KEEP_MS) {
+        this.ambossTerms.delete(id);
+        changed = true;
+      }
     }
+    if (changed || nowMs - this.ambossLeasesSavedAt >= AMBOSS_LEASES_MAX_AGE_MS / 2) this.saveAmbossLeases();
+    void this.learnSaleTerms();
+  }
+
+  private saveAmbossLeases(): void {
+    this.ambossLeasesStore.write({
+      at: new Date(this.ambossLeasesAt).toISOString(),
+      leases: this.ambossLeases,
+      ...(this.ambossTerms.size > 0 ? { terms: Object.fromEntries(this.ambossTerms) } : {}),
+    });
+    this.ambossLeasesSavedAt = Date.now();
   }
 
   /** This node's sales whose lease Amboss reported running at its last

@@ -11,6 +11,7 @@ import { InfoTip } from "./InfoTip";
 
 const STATE_LABEL: Record<FeeRecState, string> = {
   normal: "normal",
+  sold: "sold",
   exploring_lower_fee: "exploring ↓",
   protecting_liquidity: "protecting",
   recovering_cost: "recovering cost",
@@ -18,6 +19,7 @@ const STATE_LABEL: Record<FeeRecState, string> = {
 };
 const STATE_CLASS: Record<FeeRecState, string> = {
   normal: "s-normal",
+  sold: "s-good",
   exploring_lower_fee: "s-explore",
   protecting_liquidity: "s-protect",
   recovering_cost: "s-cost",
@@ -166,8 +168,10 @@ export function FeeRecommendations() {
         while it had sats to sell steps back to the last fee that sold, and isn&apos;t
         raised back to that level for a week — longer each time it fails again. Only these move in one update: a step back, an idle channel dropping to the
         price that last won it flow or to what the market charges into its peer, a fee you pinned, a new
-        channel&apos;s protected fee, a broken lease promise, and a fee outside your min/max (one below your min goes
-        to the min, and steps on from there). Apply them now, or let the autopilot manage them: what you apply here is
+        channel&apos;s protected fee, a sold channel&apos;s price, a broken lease promise, and a fee outside your min/max
+        (one below your min goes to the min, and steps on from there). A channel you <strong>sold</strong> (Magma, LSP
+        mode) charges at least what others charge into its buyer, and at least your Protect ppm, until a week after its
+        lease: its coins are sold again then, for far more than an idle channel&apos;s fee brings. Apply them now, or let the autopilot manage them: what you apply here is
         judged like the autopilot&apos;s own moves, as long as Fee automation runs — with it off, no price test is offered
         and a raise you apply is not taken back.
         </InfoTip>
@@ -179,11 +183,11 @@ export function FeeRecommendations() {
       {data ? (
         <>
           <div className="feerec-chips">
-            {(["protecting_liquidity", "recovering_cost", "exploring_lower_fee", "close_candidate"] as FeeRecState[]).map((s) => {
+            {(["protecting_liquidity", "recovering_cost", "sold", "exploring_lower_fee", "close_candidate"] as FeeRecState[]).map((s) => {
               const n = data.recommendations.filter((r) => r.state === s).length;
               return n ? (
                 <span key={s} className={`feerec-chip ${STATE_CLASS[s]}`}>
-                  {n} {STATE_LABEL[s]}
+                  {n} {s === "sold" ? `sold channel${n === 1 ? "" : "s"}` : STATE_LABEL[s]}
                 </span>
               ) : null;
             })}
@@ -300,6 +304,11 @@ export function FeeRecommendations() {
                                   market into peer <b>{marketRefText(m)}</b>
                                   {m.marketComparison === "above" ? " · you charge far more" : m.marketComparison === "below" ? " · you charge far less" : ""}
                                 </span>
+                                {m.soldFloorPpm != null ? (
+                                  <span>
+                                    sold channel: at least <b>{m.soldFloorPpm} ppm</b>, unless you pin or exclude it or its order promised less
+                                  </span>
+                                ) : null}
                                 <span>
                                   refill costs at least{" "}
                                   <b className={m.belowReplacement ? "warn" : undefined}>

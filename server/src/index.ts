@@ -18,7 +18,7 @@ import { OverridesStore } from "./services/overrides.js";
 import { AmbossStore } from "./services/ambossStore.js";
 import { BackupStore } from "./services/backup.js";
 import { EarningsLog } from "./services/earningsLog.js";
-import { Lsps1Service } from "./services/lsps1.js";
+import { lsps1Beside } from "./services/lsps1Wiring.js";
 import { ServiceFeeLedger, lndFeeLightning } from "./services/serviceFee.js";
 import {
   flushHtlcTelemetry,
@@ -105,19 +105,7 @@ function main(): void {
     lnplusStore,
     capital,
   );
-  const lsps1 = new Lsps1Service(
-    config.dataDir,
-    lnd,
-    writeLnd,
-    settings,
-    () => autopilot.sellCaps(),
-    () => autopilot.magmaOverrides(),
-    () => ambossStore.getKey(),
-    earningsLog,
-    serviceFees,
-    (orderId, sizeSats, transactionId) => autopilot.recordExternalSell(orderId, sizeSats, transactionId),
-    capital,
-  );
+  const lsps1 = lsps1Beside(autopilot, { dataDir: config.dataDir, readLnd: lnd, writeLnd, settings, amboss: ambossStore, earnings: earningsLog, serviceFees, capital });
   autopilot.start();
   lsps1.start();
   serviceFees.start();

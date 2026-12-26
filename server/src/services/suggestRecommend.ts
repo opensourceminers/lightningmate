@@ -2,7 +2,7 @@ import { getClosedChannels, getWalletInfo, type AuthenticatedLnd } from "lightni
 import { getChannelsView, getChannelsViewChecked, type ChannelView } from "./channels.js";
 import { getFlowSummary } from "./forwards.js";
 import { getOwnPubkey } from "./node.js";
-import { getFeeRecommendations, type FeeRecConfig, type FeeRecState, type FeeRecommendation } from "./feeRecommend.js";
+import { runFeeEngine, type FeeRecConfig, type FeeRecState, type FeeRecommendation } from "./feeRecommend.js";
 import { channelLeases, leaseProtection, type ChannelLease, type LeaseSources } from "./leases.js";
 import { OFFLINE_CLOSE_SIGNAL_HOURS, UPTIME_WINDOW_MS, offlineText, type ChannelUptime, type OfflineInfo } from "./channelUptime.js";
 import { onchainCosts } from "./nodeEconomics.js";
@@ -1217,18 +1217,24 @@ export function rankCloseCandidates(input: CloseInput): CloseV2Report {
     const lowYieldRead = flowRead && lowYield;
     const weak = feeState === "close_candidate" || m?.peerGate === "weak";
     if (!longOffline && !idle60 && !losing && !weak && !lowYieldRead) continue;
+    // Sold until a week ago at most, and on this list for what it routed: the
+    // fee autopilot keeps such a channel at its price ("sold") where it calls
+    // another as idle a close candidate. It counts as one here — its coins
+    // can be sold again.
+    const wasSold = feeState === "sold" && !!lease && !lease.running;
+    const flagged = feeState === "close_candidate" || wasSold;
 
     // ── Score ──
     const idleScore = longOffline ? 1 : idle60 ? 0.8 : flowRead && (routed30 === 0 || lowYield) ? 0.4 : 0;
     const negPnlScore = losing ? clamp01(-pnl60 / 5000) : 0;
-    const weakPeerScore = feeState === "close_candidate" ? 1 : longOffline ? 0.6 : m?.peerGate === "weak" ? 0.5 : 0;
+    const weakPeerScore = flagged ? 1 : longOffline ? 0.6 : m?.peerGate === "weak" ? 0.5 : 0;
     const lowReachScore = 1 - reachContribution;
     // What closing actually returns on-chain to redeploy = our current local balance
     // minus the on-chain cost to close, regardless of who opened the channel.
     const capitalFreed = Math.max(0, c.localBalance);
     const netFreed = Math.max(0, capitalFreed - closeCostSat);
     const opportunityScore = clamp01(netFreed / 2_000_000);
-    const staleScore = feeState === "close_candidate" || longOffline ? 0.7 : 0.3;
+    const staleScore = flagged || longOffline ? 0.7 : 0.3;
     let closeScore = Math.round(
       100 *
         (0.28 * idleScore +
@@ -1274,6 +1280,7 @@ export function rankCloseCandidates(input: CloseInput): CloseV2Report {
           ` - rebalancing ${Math.round(rebalCost(c.id, 60))}).`,
       );
     if (feeState === "close_candidate") reasons.push("Fee autopilot flags this peer as a close candidate.");
+    else if (wasSold) reasons.push("Its lease is over: nothing keeps it open for its buyer any more.");
     if (reachContribution < 0.15) reasons.push("Adds little unique reach — other channels already cover the same nodes.");
     if (capitalFreed >= 500_000 && input.opportunity.length) {
       reasons.push(
@@ -1392,7 +1399,7 @@ export async function getCloseSuggestionsV2(
     getOwnPubkey(lnd),
     buildGraphCache(lnd),
     getFlowSummary(lnd, 60).catch(() => null),
-    getFeeRecommendations(lnd, rebalanceRecords, null, feeConfig, channelOverrides),
+    runFeeEngine(lnd, { rebalanceRecords, cooldown: null, configOverrides: feeConfig, channelOverrides, soldLeases: ctx.leaseSources?.soldLeases }).then((r) => r.report),
     // The opens the autopilot would make (review 2026-10-25: the "redeploy
     // into" line named the top suggestion without LN+ or its skip rules — a
     // 6–10M open the autopilot would never make).

@@ -23,6 +23,7 @@ import {
 } from "../src/services/rebalanceRecommend.js";
 import type { ChannelView } from "../src/services/channels.js";
 import type { SoldLease } from "../src/services/leaseCaps.js";
+import { SOLD_AFTER_LEASE_BLOCKS } from "../src/services/leases.js";
 import { autopilotWith, paidRebalance, plannedRebalance } from "./helpers/autopilot.js";
 import type { RebalanceExecParams } from "../src/services/rebalance.js";
 import { feeNode, forwardsOut, type FeeChannel } from "./helpers/feeNode.js";
@@ -136,9 +137,14 @@ test("a source is never a fresh, private, sold, draining or best-earning channel
   // It gives at most what it holds above its own share (target 50 % + 5 %).
   assert.equal(pool[0].spareSats, 4_000_000 - 2_750_000);
   assert.equal(pool[0].keepRatio, 0.55);
-  // Its lease over, the sold channel is an ordinary channel again.
-  const later = buildSourcePool(n.channels, n.feeById, {}, REBAL_REC_DEFAULTS, { soldLeases: sold, currentBlock: 857_000 + 4320 + 144 });
-  assert.ok(later.some((s) => s.ch.id === "857000x5x0"));
+  // Its lease over, its coins are for the next sale: for a week still no
+  // source (before: one at once — drained into another channel minutes before
+  // the autopilot closed it to sell them again). Then an ordinary channel.
+  const at = (block: number) =>
+    buildSourcePool(n.channels, n.feeById, {}, REBAL_REC_DEFAULTS, { soldLeases: sold, currentBlock: block }).some((s) => s.ch.id === "857000x5x0");
+  assert.equal(at(857_000 + 4320 + 144), false);
+  assert.equal(at(857_000 + 4320 + 144 + SOLD_AFTER_LEASE_BLOCKS - 1), false);
+  assert.equal(at(857_000 + 4320 + 144 + SOLD_AFTER_LEASE_BLOCKS), true);
 });
 
 // Review of P4: Amboss's "still running" listing extended only the close
@@ -163,6 +169,20 @@ test("a sold channel past its lease by the journal's count is still no source wh
   // Amboss names a channel by its number too.
   const asNumber = String((850_000n << 40n) | (8n << 16n));
   assert.deepEqual(ids([{ ...withAmboss[1], channelId: asNumber }]), ["850000x2x0", "850000x5x0"]);
+});
+
+test("a drained sold channel nothing routes through is not refilled, and is no 'close candidate': closing it early would break its lease — unsold, the same channel is one", async () => {
+  const dead: Spec = { n: 1, local: 250_000, feePpm: 350, f30: NO_FLOW };
+  const state = async (sold: BuildCtx["sold"]) => {
+    const n = nodeOf([dead, { n: 2, local: 4_000_000 }]);
+    const ctx: BuildCtx = { ...(n.contexts.get("850000x1x0") as BuildCtx), sold };
+    n.contexts.set("850000x1x0", ctx);
+    n.fees.splice(0, 1, buildRecommendation(n.channels[0], ctx));
+    const rec = (await plan(n, routeAt(10))).recommendations.find((r) => r.channelId === "850000x1x0")!;
+    return [rec.state, rec.wouldRebalance, rec.reasons.at(-1)];
+  };
+  assert.deepEqual(await state({ source: "magma", running: true }), ["watching", false, "sold channel (Magma or LSP) with no flow in 30 days — nothing shows a refill would sell"]);
+  assert.deepEqual((await state(null)).slice(0, 2), ["close_candidate", false]);
 });
 
 test("each move is capped at the source's spare balance, and a source's planned moves shrink what it can give the next target", async () => {

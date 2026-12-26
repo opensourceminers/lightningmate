@@ -359,18 +359,18 @@ test("M6: a sale settled whose channel was opened outside LightningMate still bi
   assert.equal(s.capital.soldLeases().some((l) => l.orderId === sale.id), true, "and the rebalancer leaves it alone");
 });
 
-test("M6: a sold channel opens with a routing fee of its own — a new channel's, never above the lease's promise — and carries its order's tag", async (t) => {
+test("M6: a sold channel opens with a routing fee of its own — at least Protect ppm, never above the lease's promise — and carries its order's tag", async (t) => {
   quiet(t);
-  for (const cap of ["2200", "50"]) {
+  // (What others charge into its buyer: soldChannelFee.test.ts.)
+  for (const [cap, ppm] of [["2200", 350], ["50", 50]] as const) {
     const s = sellerSetup(t);
     const sale = s.magma.addSale({ buyerPubkey: BUYER, sizeSats: 1_000_000, feeSeller: "5000", promises: { minBlockLength: 4320, feeRateCap: cap, baseFeeCap: "0" }, timeout: IN_AN_HOUR() });
     await s.autopilot.pollSellOrders();
     s.magma.buyerPays(sale.id, s.node);
     await s.autopilot.pollSellOrders();
     const [open] = s.node.callsTo("default.openChannel");
-    const start = s.autopilot.initialRoutingFee();
     assert.ok(open, `cap ${cap}: opened`);
-    assert.deepEqual([open.use_fee_rate, Number(open.fee_rate)], [true, Math.min(start.feeRatePpm, Number(cap))], `cap ${cap}: before, LND's default (1 sat + 1 ppm)`);
+    assert.deepEqual([open.use_fee_rate, Number(open.fee_rate)], [true, ppm], `cap ${cap}: before, LND's default (1 sat + 1 ppm)`);
     assert.equal(String(open.base_fee), "0", `cap ${cap}: the promised base of 0 sat`);
     assert.equal(s.node.pending[0]?.memo, `magma:${sale.id}`, `cap ${cap}: the channel names its order`);
   }

@@ -73,6 +73,8 @@ export function lspNode(
     lspMode?: boolean;
     caps?: { maxChannelSats: number; reserveSats: number; maxDeploySats: number };
     writeDenied?: string[];
+    /** The routing fee a sold channel opens with (index.ts: the autopilot's). */
+    soldRoutingFee?: (buyerPubkey: string) => Promise<{ feeRatePpm: number; baseFeeMsat: number }>;
   } = {},
 ): LspNode {
   const dir = opts.dir ?? makeTempDir(t);
@@ -95,6 +97,7 @@ export function lspNode(
     fees,
     undefined,
     capital,
+    opts.soldRoutingFee,
   );
   const seams = svc as unknown as LspSeams;
   seams.marketReport = async () => {

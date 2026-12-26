@@ -633,6 +633,29 @@ test("the docs say when a fee that sells is kept, when a higher one is tried and
   assert.match(flat, /up to four times as much or more once in the 6 h/);
 });
 
+test("the docs and the hints say what a channel this node sold charges, and for how long — in the code's own numbers", async () => {
+  const { soldChannelFee } = await import("../src/services/feeRecommend.js");
+  const { SOLD_AFTER_LEASE_BLOCKS } = await import("../src/services/leases.js");
+  const flat = strategy.replace(/\s+/g, " ");
+  assert.equal(SOLD_AFTER_LEASE_BLOCKS, 1_008, "“about a week after it (1,008 blocks)”");
+  assert.match(flat, /\*\*about a week after it\*\* \(1,008 blocks\)/);
+  assert.deepEqual(
+    [soldChannelFee(FEE_REC_DEFAULTS, 500), soldChannelFee(FEE_REC_DEFAULTS, 100), soldChannelFee(FEE_REC_DEFAULTS, null)],
+    [500, FEE_REC_DEFAULTS.protectPpm, FEE_REC_DEFAULTS.protectPpm],
+    "“at least what other nodes charge into its buyer … and at least `protectPpm`”",
+  );
+  assert.match(flat, /charges at least \*\*what other nodes charge into its buyer\*\* — .* — and at least \*\*`protectPpm`\*\*, inside min\.\.max; with fewer than three public channels into the buyer to compare with, `protectPpm`/);
+  assert.match(read("docs/LSP-MODE.md").replace(/\s+/g, " "), /at least what other nodes charge into the buyer, and at least Protect ppm, never above what the order promised/);
+  // The Strategy page's hints and the Fees tab's explanation.
+  const panel = read("web/src/components/AutopilotPanel.tsx").replace(/" \+\s*"/g, "");
+  assert.match(panel, /A channel you sold \(Magma, LSP mode\) charges at least what others charge into its buyer, and at least Protect ppm, until a week after its lease/);
+  assert.match(panel, /the least a channel you sold \(Magma, LSP mode\) charges until a week after its lease: what others charge into its buyer where that is more, never above Max ppm/);
+  assert.match(
+    read("web/src/components/FeeRecommendations.tsx").replace(/\s+/g, " "),
+    /charges at least what others charge into its buyer, and at least your Protect ppm, until a week after its lease/,
+  );
+});
+
 // Review 2026-11-10, LSP-1, LSP-3, LSP-9, LSP-12: what LSP mode holds a buyer
 // to, in the doc and in the code's own numbers.
 test("docs/LSP-MODE.md names LSP mode's limits in the code's numbers, and calls the mode experimental, never beta", async () => {

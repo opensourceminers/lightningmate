@@ -84,6 +84,8 @@ import { DEFAULT_POLICY, applyFees, type FeeApplyItem, type FeeApplyResult } fro
 import {
   FEE_REC_DEFAULTS,
   MARKET_RUN_WAIT_MS,
+  marketInto,
+  soldChannelFee,
   STEP_BACK_KEEP_DAYS,
   STEP_BACK_MAX_REPEATS,
   type StepBackRecord,
@@ -1943,7 +1945,7 @@ export class Autopilot {
       soldChannelClose: () => this.soldChannelClose(),
       soldChannelOpen: (urgent) => this.soldChannelOpen(urgent),
       offerPrices: () => this.knownOfferPrices(),
-      initialRoutingFee: () => this.initialRoutingFee(),
+      soldRoutingFee: (buyerPubkey) => this.soldRoutingFee(buyerPubkey),
     });
     initMagmaHistory(dataDir);
     this.purchases = new MagmaPurchases(dataDir);
@@ -4758,6 +4760,24 @@ export class Autopilot {
     return {
       feeRatePpm: Math.min(p.maxPpm, Math.max(p.minPpm, FEE_REC_DEFAULTS.newChannelMinPpm)),
       baseFeeMsat: p.baseFeeMsat,
+    };
+  }
+
+  /**
+   * The routing fee a channel sold on Magma or through LSP mode opens with:
+   * the least the fee engine lets it charge while it is sold (soldChannelFee:
+   * what other nodes charge into the buyer, at least Protect ppm) — so that it
+   * does not start at a new channel's 80 ppm and wait for the next fee run,
+   * and stands right with fee automation off as well. Reads the public graph
+   * (cached for hours; waited for MARKET_WAIT_MS at most): without a
+   * reference, Protect ppm. Never fails. The caller keeps it within what the
+   * lease promised (openingFee).
+   */
+  async soldRoutingFee(buyerPubkey: string): Promise<{ feeRatePpm: number; baseFeeMsat: number }> {
+    const intoBuyer = await marketInto(this.readLnd, buyerPubkey).catch(() => null);
+    return {
+      feeRatePpm: soldChannelFee({ ...FEE_REC_DEFAULTS, ...this.feeV2Overrides() }, intoBuyer),
+      baseFeeMsat: this.state.config.policy.baseFeeMsat,
     };
   }
 
@@ -7844,6 +7864,7 @@ export class Autopilot {
       this.capital.leaseCaps(),
       marketWaitMs !== undefined ? { marketWaitMs } : {},
       this.feeLog.all(),
+      this.capital.soldLeases(),
     );
   }
   private feeApply(writeLnd: AuthenticatedLnd, items: FeeApplyItem[], opts: { shouldStop?: () => boolean; onResult?: (r: FeeApplyResult) => void } = {}) {
@@ -7877,6 +7898,7 @@ export class Autopilot {
         flowAnchors: this.flowAnchors(),
         leaseCaps: this.capital.leaseCaps(),
         feeHistory: this.feeLog.all(),
+        soldLeases: this.capital.soldLeases(),
       },
       {
         recOverrides: this.rebalanceRecOverrides(),
