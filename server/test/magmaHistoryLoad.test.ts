@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { JsonStore } from "../src/store.js";
-import { clearingFor, initMagmaHistory, marketActivity } from "../src/services/magmaHistory.js";
+import { initMagmaHistory, marketActivity, marketPrice } from "../src/services/magmaHistory.js";
 import { makeTempDir } from "./helpers/tmp.js";
 
 const DAY = 86_400_000;
@@ -22,7 +22,8 @@ test("a history stored before only sales were kept loses its rows that are not s
   });
   initMagmaHistory(dir);
   assert.equal(marketActivity(90)?.orders, 12, "the 12 sold leases, none of the 6 orders nobody paid for");
-  const c = clearingFor({ minSizeSat: 250_000, maxSizeSat: 2_000_000, blocks: 4320 });
-  assert.equal(c?.count, 12);
-  assert.equal(c?.p75Ppm, 4110, "no price nobody paid");
+  const m = marketPrice();
+  assert.equal(m?.count, 12);
+  // 4,110 ppm in all, 1,500 of it Amboss's own fee on a 1M order.
+  assert.deepEqual([m?.ratePpm, m?.high], [2610, 1], "no price nobody paid");
 });

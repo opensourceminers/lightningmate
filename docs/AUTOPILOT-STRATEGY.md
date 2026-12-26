@@ -827,7 +827,7 @@ Amboss accepts the key and an offer of this node is listed (enabled); the sellin
 better than "not realistic" (offers like this node's sell at least about once a year); and
 the lease income this capital can expect (how often offers like it fill — capped, once its own
 offer has been listed 60 days, by its own record: (fills + 1) / (years listed + ½) — × what one
-fill nets at the clearing price of comparable leases, after on-chain costs and the service
+fill nets at the market's price, after on-chain costs and the service
 fee, over the capital it could list) beats what a sat of this node's channels at least ~30
 days (4,320 blocks) old earned, capacity-weighted (until 2026-10-25 the median channel: 0 on
 a node where most route nothing). The rest stays free for routing opens; the open waits
@@ -835,7 +835,7 @@ a node where most route nothing). The rest stays free for routing opens; the ope
 much is held. Each comparison is kept: when Amboss's public book can't be read (right after
 a restart: it is cached in memory) — or the comparison fails — the last one stands for a day,
 said so, holding no more than the offer can list now; past that, or with none on record, what
-the listed offer can list is held, on the safe side (an order it accepts must find its coins). Without routing history or clearing data, nothing is held — a node can always open
+the listed offer can list is held, on the safe side (an order it accepts must find its coins). Without routing history or a market price, nothing is held — a node can always open
 its first channels. This is the one place capital allocation is unified across routing vs leasing.
 **Close list** (`rankCloseCandidates`): a channel under 30 days old — or whose age can't be
 told — is never a candidate. One that routed is protected for what it earns only when its 60-day
@@ -1014,27 +1014,8 @@ fundable (cut,
 disabled while its smallest channel can't be funded, listed again once it can — its terms,
 price and the size that can be funded, written and read back before the listing), gives it the
 standard 4,320-block lease and the
-routing-fee promise (with auto-size), and prices it per `sellPricingMode` (with
-auto-price): `fast` = the 25th percentile of what buyers actually paid, `balanced` = their
-median, `premium` = their 75th percentile, `auto` = between the 25th and 75th percentile,
-starting in the middle and stepping up after each sale (it never steps down on its own, but
-follows the market when what buyers pay moves) — never below the profit floor. The base
-fee is the one comparable offers charge (their median; 0 sat is a base too), the offer's own
-while it is within max(50 sat, 20 %) of it. Beyond that it follows **at once when far off**
-(the offer's base under half the market's or over twice it — the 0 that 0.8.0 left among
-them), **else once the market's base has held at its level for 1.5 h** (a level that moves
-beyond the tolerance starts the clock afresh, so a median one listing moves back and forth is
-never followed), and **never sooner than 6 h after its last base move** (the autopilot stamps
-each verified one). **Within a day of a base move it follows only a level that has held for 12 h**,
-however far off (0 excepted): the median of a few offers jumps between two levels, and 284 ↔ 852 sat
-counted as "far off" both ways, moving the live offer's base every 6–9 h for days. The clock also starts afresh when the offer's base moves by hand. Market →
-Sell shows a pending move beside the base fee ("→ 284 at 17:14") and says why in its reasons.
-(Until 2026-10-25 every move waited a day: the live offer kept its 0 for 24 h.) A base that
-moves keeps the offer's price at the representative size √(min·max) — the rate makes up
-the rest, so smaller orders pay more or less with it — and a lower base never goes on where
-the offer's smallest order would then pay less than opening and closing its channel costs at
-today's fee rate (the order lane's accept floor). (0.8.0's writes had left the live offer at
-0 sat while nearly every offer charged one.) Each offer
+routing-fee promise (with auto-size), and prices it from the market's price (with auto-price;
+"What an offer asks" below) — never below the profit floor. Each offer
 is priced for the lease it carries after the write: the standard one with auto-size, else
 the one it keeps — a longer lease buyers use (60, 90, 180 days) is priced as such, and a
 price for a shorter lease than the offer promises is never applied to it. With every
@@ -1090,6 +1071,71 @@ the buyer's node is offline none is asked for (tried again when it is back; a fo
 operator's to decide). A close the buyer's node refuses for its fee ("fee proposal exceeds max fee")
 is under way in LND all the same and may finish at LND's own estimate, above the maximum: the order's
 history says so once, and the close is asked again only if the channel is still open a day later.
+
+**What an offer asks** (`magmaPricing.ts`, `magmaHistory.ts marketPrice`). *The market's price* is
+one line for every channel size, a rate plus a base fee: the line closest to what the sellers of the
+last 30 days got (least total distance; 3,000 ppm + 568 sat on 2026-12-26, and the median sale of every
+size from 1M to 50M within 5 % of it; hardly any channel under 1M is sold). Read from leases of the offer's own length (±10 %) — buyers
+pay about the same for 30, 90 and 180 days, so a price is never scaled from one length to another.
+With fewer than 40 sales in 30 days the window goes to 90, then 365 days; 12 to 39 sales in a year
+give the level of the standard lease's line; hardly any, that line as it is; fewer than 12 in the
+whole market, no price (listed offers stand in, see below). Two things are not in it: Amboss's own
+fee, which the buyer pays on top (1,500 ppm up to 1M, 1,000 to 5M, 750 to 50M, 500 above; the live
+book's where three offers of a size carry it), and this node's own sales, or a cheap offer would talk
+its own market price down. Before, an offer was priced at ONE size, √(min·max), from the sales inside
+its own window with Amboss's fee in them, and split with the median base of the listed offers: right
+at one size at best, and rewritten nearly 60 times in 33 days between half and one and a half times
+the market.
+
+*Where it starts:* `balanced` 2 % under the market (a quarter of all sales are made at exactly its
+price, most by sellers with a higher score, who come first at the same one), `fast` at the low quartile
+of what leases sold for but at least 5 % under, `premium` at the high quartile, `auto` where `balanced`
+does.
+
+*Where it goes from there:* how far under the market this node sells can't be read off anywhere — it
+depends on its seller score and on how much it lists — so each offer learns it. The main run keeps a
+record per offer of when it was for sale and at which price (`offerPriceLog`: a look at the start of
+the run and one after its writes; more than 6 h without a look, or three runs where they are further
+apart than 2 h, are left out). From it, and from
+Amboss's completed orders, follows what became of every purchase the offer could have served (its
+sizes, its lease; channels bought within 20 minutes are one purchase): it came — any order of this
+node counts, also one that was turned down — or it went to another seller (`purchasesSeen`). What
+buyers do at a price is read from that: a chance to be picked at the market's price, and how much
+each step off it adds, 60 pairs of the two weighed by how well they fit what was seen; what was seen
+60 days ago counts half. The best price is then the one at which the coins on offer earn the most per
+day they are bound: the price, over the lease and the wait for a buyer before it (`worthOf`). With
+much to sell a lower price wins, because the coins wait shorter; with little, a higher one.
+
+The offer goes there **a step of 5 % at a time** (`nextSearch`), and only when the best price promises
+2 % more than the one it has: **down** after 5 purchases it could have served at the price it has went
+to other sellers, and 72 h after the last step down at the earliest; **up** after an order came at it.
+(The 72 h: days in which nobody could order — the node not reachable from outside, its score down —
+look just like a price that is too high. Without them five such days took 20M to 68 % of the market,
+and the burst that ended them was sold there.) **Never** under 60 % of the market's price, nor under
+the profit floor; above the start only in `auto`, as far as `premium`'s price; `premium` itself does
+not move, and keeps what the other modes learned for when they are back. When less than a quarter of
+the most it had to sell was left and at least half is there again, the search goes back to where it
+stood with that, if it went lower since (and to its start when four times as much comes in as it ever
+had): a small rest finds few buyers, and what it went down to is no price for all the coins. No step while an order waits or is being served, while LND gives no fee
+estimate, or when the orders couldn't be read. Market → Sell says what the offer asks, the last step
+and why, and what came of the price since; and where it goes no lower though nothing comes, why: it is
+at 60 % (a lower price might still sell, or something else keeps buyers away), at the profit floor, or
+no lower price is expected to earn more.
+
+(Evidence: while the live offer asked 10 % over the market or more — 14 days — 71 purchases it could
+have served went to others; its sales since December came at 47–72 % of it, two of them within 21
+minutes of a price drop. Tried on 145 days of real purchases against fourteen kinds of buyers, with 3M
+to 40M to sell, the rule earned 91 to 93 % of what the best fixed price would have, known beforehand;
+2 % under the market throughout earned 63 to 76 %, and steps by fixed waiting times 85 to 89 %. (How
+far apart they are depends on the buyers assumed: nine other kinds, tried for the review, gave the rule
+92 to 93 %.) Until
+0.10.1 only sales moved the price, upward; an older version's rule went down without an end and once
+walked an offer to nothing — hence the evidence a step needs, and the floor.)
+
+*When it is rewritten:* once it is 1.5 % dearer or 3 % cheaper than it should be, at the size of the
+smallest tenth of the market's orders, of its typical one or of the largest tenth (within its window).
+A price the profit floor sets, or one read from listed offers, moves only from 10 % off. Every write's
+reason names both prices and the share of the market's; a step says why it was taken.
 
 **How much is listed (0.8.7).** With auto-size and auto-relist, a node's one offer lists what the
 capital cap (`sellMaxDeploySats`) and the wallet allow, and takes orders up to the max channel size.

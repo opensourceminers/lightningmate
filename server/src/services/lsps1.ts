@@ -26,6 +26,8 @@ import { JsonStore, recordStoreIncident } from "../store.js";
 import type { SettingsStore } from "./settings.js";
 import type { EarningsLog } from "./earningsLog.js";
 import { getMagmaRecommendations, MAGMA_V2_DEFAULTS } from "./magmaRecommend.js";
+import { clearingAt, marketPrice, type ClearingStats } from "./magmaHistory.js";
+import { linePpmAt, priceLevels, type PriceLine, type PricingMode } from "./magmaPricing.js";
 import { CLOSE_TX_VBYTES, OPEN_TX_VBYTES, onchainCosts } from "./nodeEconomics.js";
 import { saleFeeConfig, type ServiceFeeLedger } from "./serviceFee.js";
 import { checkPeerListing, couldNotConnect, ensureConnected, fundChannel, isPendingChannelsLimit, isPreBroadcastRefusal, opensBlocked } from "./channelOps.js";
@@ -453,8 +455,9 @@ interface PricingContext {
   at: number;
   /** Routing-adjusted minimum lease yield (ppm of size, per year). */
   minLeasePpmPerYear: number;
-  /** Market-level effective price (ppm per year) from the Magma engine, if known. */
-  marketPpmPerYear: number | null;
+  /** What the market pays for a lease of `blocks`, at the pricing mode's own
+   *  level: a rate and a base fee, for every channel size (null: not known). */
+  market: (PriceLine & { blocks: number }) | null;
   openCostSat: number;
   closeCostSat: number;
   serviceFeeRate: number;
@@ -545,14 +548,9 @@ export class Lsps1Service {
     /** Live sell caps (shared with Magma): max channel size, on-chain reserve,
      *  aggregate deploy cap. */
     private readonly caps: () => { maxChannelSats: number; reserveSats: number; maxDeploySats: number },
-    /** The Magma engine's inputs (pricing mode, adaptive level, capital caps,
-     *  the routing-fee promise), so both demand sources price — and promise —
-     *  alike. */
-    private readonly pricingMode: () => {
-      sellPricingMode: "fast" | "balanced" | "premium" | "auto";
-      adaptiveLevel: number;
-      offerFeeCaps?: OfferFeeCaps | null;
-    },
+    /** The Magma engine's inputs (pricing mode, capital caps, the routing-fee
+     *  promise), so both demand sources price — and promise — alike. */
+    private readonly pricingMode: () => { sellPricingMode: PricingMode; offerFeeCaps?: OfferFeeCaps | null },
     private readonly ambossKey: () => string,
     private readonly earnings: EarningsLog,
     /** Completed sales enqueue their service fee here (paid in the background). */
@@ -1309,8 +1307,9 @@ export class Lsps1Service {
    * floor, the on-chain costs. Not read in the request path while a price is
    * known: fresh for a minute, and up to PRICING_STALE_OK_MS old it is used
    * as it is while a refresh runs behind the answer. With none at all (the
-   * first order after a start), the market gets PRICING_WAIT_MS, then the
-   * local profit floor answers and the market read lands for the next order.
+   * first order after a start), the market gets PRICING_WAIT_MS, then what
+   * is known here answers (localPricing) and the market read lands for the
+   * next order.
    * (Before, every order more than a minute after the last one waited for
    * the engine's Amboss reads — over Tor when routed so — and ZEUS gives up
    * on create_order after 7 s; the order was made anyway, and two such
@@ -1333,7 +1332,7 @@ export class Lsps1Service {
       const ctx = await Promise.race([refresh, waited]);
       if (ctx) return ctx;
     } catch {
-      // the market read failed outright: the local floor below
+      // the market read failed outright: what is known here, below
     } finally {
       clearTimeout(timer);
     }
@@ -1357,36 +1356,49 @@ export class Lsps1Service {
     return this.pricingRefresh;
   }
 
-  /** The market from the Magma engine; the local profit floor when the
-   *  market can't be read. */
+  /** The market from the Magma engine; what is known here when it can't be
+   *  read. */
   private async readPricing(): Promise<PricingContext> {
     try {
       const report = await this.marketReport();
-      const rec = report.sell.recommendations[0];
+      // Without any sale history: what the engine reads from listed offers.
+      const listed = report.sell.recommendations[0]?.recommended;
       return {
         at: Date.now(),
         minLeasePpmPerYear: report.sell.recommendedMinLeasePpmPerYear,
-        marketPpmPerYear:
-          rec != null
-            ? rec.recommended.effectiveFeePpm / (rec.recommended.minBlockLength / BLOCKS_PER_YEAR)
-            : null,
+        market:
+          this.marketLine(report.sell.clearing) ??
+          (listed ? { ratePpm: listed.effectiveFeePpm, baseSat: 0, blocks: listed.minBlockLength } : null),
         openCostSat: report.sell.onchainOpenCostSat,
         closeCostSat: report.sell.onchainCloseCostSat,
         serviceFeeRate: saleFeeConfig().bps / 10_000,
       };
     } catch {
-      // Market unreachable — quote from the local profit floor only.
+      // Market unreachable: quote from what is known here.
       return this.localPricing();
     }
   }
 
-  /** The local profit floor alone: no market level. */
+  /** The standard lease's price on the market, at the pricing mode's own
+   *  level. (Not this node's Magma offer's price: that one is for the offer's
+   *  own lease and size, and as far under the market as its own search went —
+   *  read as a rate a year, an offer of 90-day leases had a 30-day channel
+   *  quoted at 1,410 ppm where the market pays 3,568.) */
+  private marketLine(c: ClearingStats | null | undefined): PricingContext["market"] {
+    if (!c || !(c.medianPpm > 0)) return null;
+    const { start } = priceLevels(this.pricingMode().sellPricingMode, { low: c.p25Ppm / c.medianPpm, high: c.p75Ppm / c.medianPpm });
+    return { ratePpm: c.ratePpm * start, baseSat: c.baseSat * start, blocks: c.blocks };
+  }
+
+  /** What is known without asking anyone: the local profit floor, and the
+   *  market as the sales on disk have it. */
   private async localPricing(): Promise<PricingContext> {
     const oc = await onchainCosts(this.readLnd);
+    const known = marketPrice();
     return {
       at: Date.now(),
       minLeasePpmPerYear: Math.round(MAGMA_V2_DEFAULTS.defaultRoutingOpportunityPpmPerYear * MAGMA_V2_DEFAULTS.minLeaseVsRoutingRatio),
-      marketPpmPerYear: null,
+      market: this.marketLine(known && clearingAt(known, known.medianSizeSat)),
       openCostSat: oc.openCostSat,
       closeCostSat: oc.closeCostSat,
       serviceFeeRate: saleFeeConfig().bps / 10_000,
@@ -1398,8 +1410,8 @@ export class Lsps1Service {
     return getMagmaRecommendations(this.readLnd, this.ambossKey(), this.pricingMode());
   }
 
-  /** Price an order: market level scaled to the requested duration, never below
-   *  the profit floor (routing opportunity + on-chain costs + min net profit,
+  /** Price an order: the market's price for its size, scaled to the requested
+   *  duration, never below the profit floor (routing opportunity + on-chain costs + min net profit,
    *  all net of the service fee) — the same economics Magma selling uses. */
   private async quote(sizeSat: number, durationBlocks: number): Promise<{ feeTotalSat: number; effectivePpm: number } | { refuse: string }> {
     const ctx = await this.pricingContext();
@@ -1421,7 +1433,7 @@ export class Lsps1Service {
         refuse: `the least this LSP can sell a ${sizeSat} sat channel for (opening and closing it, and what it must earn) is above the most it ever asks for one right now — usually high on-chain fees; try a larger channel, or later`,
       };
     }
-    const market = ctx.marketPpmPerYear != null ? ctx.marketPpmPerYear * years : 0;
+    const market = ctx.market ? (linePpmAt(ctx.market, sizeSat) * durationBlocks) / ctx.market.blocks : 0;
     const effectivePpm = Math.min(Math.max(floor, market), MAGMA_V2_DEFAULTS.maxFeeRatePpm);
     return { feeTotalSat: Math.ceil((sizeSat * effectivePpm) / 1_000_000), effectivePpm: Math.round(effectivePpm) };
   }

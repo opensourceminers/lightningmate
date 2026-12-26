@@ -10,14 +10,13 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { installFetchMock } from "./helpers/fetchMock.js";
 import { FakeMagma } from "./helpers/magma.js";
-import { FakeMarket } from "./helpers/market.js";
+import { FakeMarket, marketHistory, soldLeases } from "./helpers/market.js";
 import { AMBOSS_API } from "./helpers/amboss.js";
 import { startApi } from "./helpers/apiHarness.js";
 import { FakeLnd } from "./helpers/fakeLnd.js";
 import { BUYER } from "./helpers/autopilot.js";
 import { quiet } from "./helpers/lifecycle.js";
 import { withEnv } from "./helpers/env.js";
-import { __setHistoryForTests } from "../src/services/magmaHistory.js";
 import type { AfterHook } from "./helpers/tmp.js";
 
 async function setup(t: AfterHook, chainBalance = 1_400_000) {
@@ -119,10 +118,7 @@ test("each offer is held against the lease its price is for: a 90-day offer kept
   quiet(t);
   const { api, magma } = await setup(t, 8_000_000);
   api.autopilot.setConfig({ sellEnabled: true, sellAutoReprice: true, sellAutoSize: false, sellMaxDeploySats: 50_000_000, sellMaxChannelSats: 10_000_000 });
-  __setHistoryForTests(
-    Array.from({ length: 30 }, (_, i) => ({ at: Date.now() - i * 86_400_000, sizeSat: 1_500_000, blocks: 4320, apr: 0.05, leasePpm: 4110, status: "FINISHED" })),
-  );
-  t.after(() => __setHistoryForTests([]));
+  marketHistory(t, [...soldLeases(60, { ratePpm: 3000, baseSat: 568 }), ...soldLeases(60, { ratePpm: 5000, baseSat: 600 }, { blocks: 12_960 })]);
   const window = { minSats: 1_000_000, maxSats: 2_000_000, totalSats: 2_000_000, feeRateCap: "2200", baseFeeCap: "1" };
   const ninety = magma.addOffer({ ...window, feeRatePpm: 2_000, baseFeeSats: 852, minBlockLength: 12_960 });
   const odd = magma.addOffer({ ...window, feeRatePpm: 66, baseFeeSats: 852, minBlockLength: 5_000 });
@@ -130,10 +126,10 @@ test("each offer is held against the lease its price is for: a 90-day offer kept
   const diag = (id: string) => body.offers.find((o: { offerId: string }) => o.offerId === id);
   // Before: the target was the standard 4,320 blocks at the 30-day price.
   assert.equal(diag(ninety.id).target.minBlockLength, 12_960);
-  assert.ok(diag(ninety.id).target.feeRatePpm > 10_000, `the 90-day price: ${diag(ninety.id).target.feeRatePpm}`);
+  assert.deepEqual([diag(ninety.id).target.feeRatePpm, diag(odd.id).target.feeRatePpm], [4900, 2940], "2 % under what leases of 90 and of 30 days sell for");
   const ninetyTerms = check(body, `terms:${ninety.id}`).detail;
   assert.doesNotMatch(ninetyTerms, /lease: Amboss has/);
-  assert.match(ninetyTerms, /the engine would list [\d,]+ ppm \+ 852 sat \(12,329 ppm effective for 12,960 blocks\)/);
+  assert.match(ninetyTerms, /the engine would list 4,900 ppm \+ 588 sat \(5,316 ppm effective for 12,960 blocks\)/);
   assert.doesNotMatch(ninetyTerms, /not applied/, "a price for the lease it keeps is applied");
   const oddTerms = check(body, `terms:${odd.id}`).detail;
   assert.match(oddTerms, /lease: Amboss has 5,000 blocks, the standard is 4,320/);

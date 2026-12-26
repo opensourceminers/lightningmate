@@ -3,11 +3,13 @@ import type {
   BuyOffer,
   BuyQuote,
   CheckStatus,
+  ClearingStats,
   Eligibility,
   EligibilityVerdict,
   LeaseBenchmark,
   MagmaOrderLocal,
   MagmaPurchase,
+  MagmaSellRecommendation,
   MagmaV2Report,
   MyOffer,
   MyOrder,
@@ -334,44 +336,6 @@ export function offerOwner(control: OfferControl | undefined, sellEnabled: boole
   return { label: "autopilot", yours: false, title: `Managed by the autopilot (as your Automation settings say).${listing}` };
 }
 
-/**
- * The base fee move the autopilot has pending for an offer, said where the
- * base fee is shown (2026-10-25: the move waited a day and nothing on the page
- * said so — the 0 that 0.8.0 left looked like the autopilot's choice). Only
- * for an offer the autopilot prices: "→ 284 at 16:14", "→ 284 next run",
- * "kept" when the engine keeps the offer's own (with the market's, its
- * smallest order would fall below cost — never "→ 284 next run" for a move
- * that won't come), or null when its base is where comparable offers' is.
- * `time` formats the moment (local time; the date too when it isn't today).
- */
-export function baseFeeFollow(
-  o: Pick<MyOffer, "id" | "baseFeeSats">,
-  report: Pick<MagmaV2Report, "sell"> | null | undefined,
-  autoPriced: boolean,
-  time: (iso: string) => string = localMoment,
-): { cell: string; title: string } | null {
-  if (!autoPriced) return null;
-  const r = report?.sell.recommendations.find((x) => x.offerId === o.id);
-  if (!r?.baseFeeDiffers || r.baseFeeMarketSat == null || r.baseFeeMarketSat === o.baseFeeSats) return null;
-  const market = r.baseFeeMarketSat;
-  if (r.baseFeeKept) {
-    return {
-      cell: "kept",
-      title:
-        `Comparable offers charge ${market} sat base; this offer keeps its own: with the market's, its smallest order would pay less than ` +
-        "opening and closing its channel costs at today's fee rate — an order the order lane turns down.",
-    };
-  }
-  const when = r.baseFeeFollowsAt ? `at ${time(r.baseFeeFollowsAt)}` : "next run";
-  return {
-    cell: `→ ${market} ${when}`,
-    title:
-      `Comparable offers charge ${market} sat base; the autopilot moves this offer's base there ${r.baseFeeFollowsAt ? `at ${time(r.baseFeeFollowsAt)}` : "at its next run"} ` +
-      "— right away when the base is far off, else once the market's has held for 1.5 h; at most once every 6 h, and within a day of a move only to a level that has held for 12 h. " +
-      "The rate makes up the rest, so a channel of the offer's typical size costs the same.",
-  };
-}
-
 /** The Sell tab's banner for orders waiting on you: a decision to make in
  *  time, or — paid, their channel not one the lane opens — your Open click
  *  (final review 2026-10-25: both read "accept or reject in time"). Null:
@@ -388,13 +352,6 @@ export function pendingOrdersBanner(s: { pendingSellerOrders: number; pendingSel
   }
   if (parts.length === 0) return null;
   return `${parts.join("; ")}, or Amboss counts ${decide + opens === 1 ? "it" : "them"} against your seller score.`;
-}
-
-/** "16:14" today, "Mon 16:14" on another day (local time). */
-function localMoment(iso: string): string {
-  const d = new Date(iso);
-  const hm = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-  return d.toDateString() === new Date().toDateString() ? hm : `${d.toLocaleDateString([], { weekday: "short" })} ${hm}`;
 }
 
 /** The Sell tab's "keep disabled" for an offer a switch-on is to list
@@ -503,14 +460,16 @@ export function priceDraft(
 }
 
 /** Said before an offer is saved whose lease isn't the one its price was
- *  worked out for (the lease edited after a price button): a longer lease at
- *  a shorter one's price undercharges for it. Null: they match, or no price
- *  button set the price. */
+ *  worked out for (the lease edited after a price button). A longer lease
+ *  hardly sells for more, so it earns less a day: that is what to know — not
+ *  "raise the price in proportion", as it said (90-day leases sell for
+ *  2,504 ppm + 495 sat, 30-day ones for 3,000 + 568). Null: they match, or no
+ *  price button set the price. */
 export function pricedLeaseWarning(blocks: number, pricedForBlocks: number | null): string | null {
   if (pricedForBlocks === null || blocks <= pricedForBlocks) return null;
   return (
-    ` Its price was worked out for a ${fmt(pricedForBlocks)}-block lease, and it promises ${fmt(blocks)} blocks — ` +
-    "a longer lease at that price may sit below its profit floor: raise the price with the lease (about in proportion to its length)."
+    ` Its price was worked out for a ${fmt(pricedForBlocks)}-block lease, and it promises ${fmt(blocks)} blocks: your coins are bound that much longer ` +
+    "for the same money, and the price may be below the longer lease's profit floor. (Buyers hardly pay more for a longer lease — a shorter one earns more a day.)"
   );
 }
 
@@ -612,32 +571,75 @@ export function priceHoldNote(
     : `${yours}${apart}: within ${n(r.repriceThresholdPpm)} ppm counts as well priced.`;
 }
 
+/** The market's price, as Market → Sell says it: the rate and base leases
+ *  like this one sold for, and how many sales say so. */
+export function marketPriceLine(c: Pick<ClearingStats, "ratePpm" | "baseSat" | "count" | "windowDays">, leaseDays: number | null): string {
+  const base = c.baseSat > 0 ? ` + ${fmt(c.baseSat)} sat` : "";
+  return `${leaseDays ? `${leaseDays}-day leases` : "leases"} sell for ${fmt(c.ratePpm)} ppm${base}, whatever their size (${c.count} sales in ${c.windowDays} days)`;
+}
+
+/**
+ * How the autopilot looks for the price an offer earns the most at, in a few
+ * words: what it asks of the market's price, the last step it took and why,
+ * and what came of this price since. Where it goes no lower and nothing
+ * comes, it says so, and why. Null: the price isn't the autopilot's, or
+ * nothing says what the market pays.
+ */
+export function priceSearchLine(
+  r: Pick<MagmaSellRecommendation, "marketShare" | "search" | "seen">,
+  autoPriced: boolean,
+  day: (iso: string) => string = (iso) => new Date(iso).toLocaleDateString([], { day: "numeric", month: "short" }),
+): string | null {
+  if (!autoPriced || r.marketShare === null) return null;
+  const said = [`The autopilot asks ${Math.round(r.marketShare * 100)}% of the market's price.`];
+  const moved = r.search?.moved;
+  if (moved) said.push(`Last step ${moved.dir} on ${day(moved.at)}: ${moved.why}.`);
+  const s = r.seen;
+  if (s && s.purchases > 0) {
+    said.push(`${moved ? "Since then" : "So far"} ${s.came === 0 ? "none" : s.came} of ${s.purchases} purchase${s.purchases === 1 ? "" : "s"} it could have served came to it.`);
+    if (s.came === 0 && s.purchases >= LOWEST_TRIED && s.lowest)
+      said.push(NO_LOWER[s.lowest]);
+  }
+  return said.join(" ");
+}
+/** This many purchases that went elsewhere make the question why it goes no
+ *  lower (the server's SEARCH_PURCHASES, what a step down needs). */
+const LOWEST_TRIED = 5;
+const NO_LOWER = {
+  search_floor: "It goes no lower: a lower price might still sell, or something else keeps buyers away.",
+  profit_floor: "It goes no lower: a step more would be under your profit floor.",
+  earns_no_more: "It goes no lower: from all it has seen, a lower price isn't expected to earn you more.",
+} as const;
+
 /** The Overview's lease benchmark line (D12): live, or that selling isn't
  *  realistic for this node — never a constant. */
 export function leaseBenchmarkLine(b: LeaseBenchmark | undefined): string | null {
   if (!b || b.status === "unknown") return null;
-  // What buyers paid — a seller nets less (on-chain costs, the service fee).
-  if (b.status === "eligible" && b.grossAprPct !== null) return `Magma lease ≈ ${b.grossAprPct}%/yr (gross, buyer-paid)`;
+  // A seller nets less (on-chain costs, the service fee).
+  if (b.status === "eligible" && b.aprPct !== null) return `Magma lease ≈ ${b.aprPct}%/yr (before on-chain costs)`;
   if (b.status === "not_realistic") return "Magma selling: not realistic for this node yet";
   return null;
 }
 
 export const CHECK_MARK: Record<CheckStatus, string> = { ok: "✓", problem: "✗", info: "ℹ", unknown: "?" };
 
-/** What each pricing mode really does (m3-sellpath:misleading-ui: "Low" did
- *  not undercut; "Auto" no longer steps down for lack of sales — but it does
- *  follow the market down, so it doesn't say "never lowers"). */
+/** What each pricing mode really does: where it starts, and where its search
+ *  goes from there (server/src/services/magmaPricing.ts). */
 export const PRICING_MODES: { id: AutopilotConfig["sellPricingMode"]; label: string; desc: string }[] = [
   {
     id: "auto",
     label: "Auto",
-    desc:
-      "between the 25th and 75th percentile of what buyers actually paid: starts in the middle and steps up after each sale — it never steps down on its own, " +
-      "but it follows the market: when buyers pay less, your price comes down with it (not below your profit floor for a typical order)",
+    desc: "as Market, and above it too while orders keep coming: as far as Premium's price",
   },
-  { id: "fast", label: "Low", desc: "the low end of what buyers actually paid (their 25th percentile) — not below your profit floor for a typical order" },
-  { id: "balanced", label: "Median", desc: "the median of what buyers actually paid" },
-  { id: "premium", label: "Premium", desc: "the top of what buyers paid (75th percentile)" },
+  { id: "fast", label: "Low", desc: "starts at least 5% under the market's price and looks for its best price from there down, as Market does" },
+  {
+    id: "balanced",
+    label: "Market",
+    desc:
+      "starts 2% under the market's price and learns at which one your coins earn the most: a step (5%) down once 5 purchases it could have served went elsewhere, one every 3 days at most, " +
+      "and back up when orders come and a higher price promises more — never under 60% of the market's price, or your profit floor for a typical order",
+  },
+  { id: "premium", label: "Premium", desc: "what the dearest quarter of leases sold for, and stays there: fewer sales, more from each" },
 ];
 
 /**

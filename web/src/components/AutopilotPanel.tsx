@@ -914,10 +914,11 @@ export function AutopilotPanel({ initialSub }: { initialSub?: string }) {
               <h3 className="sub">
                 Offer pricing
                 <InfoTip label="About offer pricing">
-                  With auto-pricing on, your enabled offer is priced from what buyers actually paid for comparable leases, at the level
-                  below — not below your profit floor, which is worked out for a typical order of your offer; with auto-size on, the smallest
-                  order the offer takes is kept large enough to pay for its channel as well. (Price is not what gets a seller picked; it
-                  decides what a sale earns.)
+                  The market's price is what other sellers' leases sold for lately, Amboss's own fee not in it: a rate and a base fee that
+                  hold for every channel size. With auto-price on, your offer starts at the level below and looks for the price your coins
+                  earn the most at: a lower one sells sooner, a higher one brings more per sale, and what buyers did at each price so far
+                  decides. It never asks less than your profit floor, worked out for a typical order of your offer; with auto-size on, the
+                  smallest order the offer takes is kept large enough to pay for its channel as well.
                 </InfoTip>
               </h3>
               <div className="mode-select">
@@ -939,7 +940,7 @@ export function AutopilotPanel({ initialSub }: { initialSub?: string }) {
               </div>
               <h3 className="sub">Automation</h3>
               <div className="ap-checks">
-                {flagBox("sellAutoReprice", "Auto-price the enabled offer from what buyers actually paid (at the level above, not below your profit floor for a typical order)")}
+                {flagBox("sellAutoReprice", "Auto-price the enabled offer: from the market's price, at the level above, a step down while buyers go elsewhere and up again when orders come")}
                 {flagBox(
                   "sellAutoSize",
                   "Auto-size the offer: a lease buyers use (30 days, or the 60, 90 or 180 days you set), the routing-fee promise, and a window from the smallest channel that pays for itself up to what can be funded",

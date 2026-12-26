@@ -1,5 +1,18 @@
 import { JsonStore } from "../store.js";
 import { marketOrderHistory, type RawMarketOrder } from "./amboss.js";
+import {
+  fitPriceLine,
+  linePpmAt,
+  LINE_SAMPLE,
+  quantile,
+  quartilesAroundLine,
+  spanAt,
+  type Demand,
+  type LeaseSale,
+  type PriceLine,
+  type PriceSpan,
+  type Purchase,
+} from "./magmaPricing.js";
 
 /**
  * Magma market HISTORY — what actually sold, at what price.
@@ -26,6 +39,11 @@ import { marketOrderHistory, type RawMarketOrder } from "./amboss.js";
  *
  *   fee_sat = size * lnr * blocks / BLOCKS_PER_YEAR
  *   lease_ppm = lnr * blocks / BLOCKS_PER_YEAR * 1e6
+ *
+ * That is what the BUYER paid: Amboss's own fee is in it (AMBOSS_FEE_TIERS).
+ * Checked to the sat on this app's first live seller's five sales (2026-12-26).
+ * Until then the price of an offer was set from the buyers' figure — 750 to
+ * 1,500 ppm of 3,000 too dear.
  */
 
 export const BLOCKS_PER_YEAR = 52_560;
@@ -37,43 +55,73 @@ export interface MarketOrder {
   blocks: number;
   /** Annualised rate the buyer paid, e.g. 0.0442. */
   apr: number;
-  /** Whole-lease fee in ppm of channel size. */
+  /** What the buyer paid for the whole lease, in ppm of channel size —
+   *  Amboss's own fee in it. */
   leasePpm: number;
   status: string;
 }
 
-export interface ClearingStats {
-  /** Orders that matched, and how wide a window they came from. */
+/** One of this node's own sales, as its order has it. */
+export interface OwnSale {
+  /** When the order came in (epoch ms) — the `date` of its row, to the ms. */
+  at: number;
+  sizeSat: number;
+}
+
+/** An order this node got, whatever became of it. */
+export interface OwnOrder extends OwnSale {
+  /** What it pays for the lease (sat); null: not known. */
+  feeSat: number | null;
+}
+
+/**
+ * What the market pays for a lease: a rate and a base fee that hold for every
+ * channel size (magmaPricing.ts), as the seller gets them — Amboss's own fee
+ * not in them.
+ */
+export interface MarketPrice extends PriceLine {
+  /** The quartiles of the sales around that price (1 = at it): a quarter sold
+   *  for less than `low` × it, a quarter for more than `high` × it. */
+  low: number;
+  high: number;
+  /** The sales it is read from, and how far back they go. */
   count: number;
   windowDays: number;
   ordersPerMonth: number;
-  /** Whole-lease ppm actually paid. */
+  /** Their sizes: the median, and the 10th and 90th percentile. */
+  medianSizeSat: number;
+  smallSat: number;
+  largeSat: number;
+  /** The lease the price is for. */
+  blocks: number;
+  /** Whose price it is: leases of this length; leases of this length for the
+   *  level, the standard lease's sales for the split into rate and base (too
+   *  few for both); the standard lease's, as they are (hardly any of this
+   *  length sold); or, with too few of the standard one either, every sale. */
+  basis: "lease" | "lease_level" | "standard_lease" | "every_lease";
+}
+
+/** A market price at one channel size, as the pages show it. */
+export interface ClearingStats {
+  /** The sales it comes from, and how wide a window they came from. */
+  count: number;
+  windowDays: number;
+  ordersPerMonth: number;
+  /** What sellers got for the whole lease, in ppm of a channel of the size
+   *  asked for (Amboss's own fee not in it): the low quartile, the market's
+   *  price, the high quartile. */
   p25Ppm: number;
   medianPpm: number;
   p75Ppm: number;
-  /** Annualised rate at the median, for comparing against routing yield. */
+  /** The market's price a year, for comparing against routing yield. */
   medianApr: number;
   medianSizeSat: number;
-  /** Lease length the band is normalised to. */
+  /** The lease the price is for. */
   blocks: number;
-  /** These are the sales of EVERY size: the size band asked for had fewer
-   *  than MIN_CLEARING_SAMPLE in a year (clearingOrAll). */
-  allSizes?: boolean;
-}
-
-export interface DemandFit {
-  windowDays: number;
-  /** Every order in the window, whatever its size. */
-  totalOrders: number;
-  /** Orders our offer's size window could actually have served. */
-  matchingOrders: number;
-  sharePct: number;
-  reachableOrdersPerMonth: number;
-  medianOrderSat: number;
-  /** max_size needed to reach ~half of all orders. Null when already there. */
-  maxSizeForHalfMarket: number | null;
-  /** What each candidate max_size would unlock, for the UI slider. */
-  ladder: { maxSizeSat: number; sharePct: number; ordersPerMonth: number }[];
+  /** The price itself, as an offer states it. */
+  ratePpm: number;
+  baseSat: number;
+  basis: MarketPrice["basis"];
 }
 
 /** Lease durations the market actually uses; anything else barely trades. */
@@ -89,6 +137,38 @@ export const DEFAULT_LEASE_BLOCKS = 4320;
  */
 const MAX_SANE_APR = 1.0; // 100%/yr
 const MIN_SANE_SIZE = 20_000;
+
+/**
+ * Amboss's own fee on an order: ppm of its size, by its size. The buyer pays
+ * it on top of the seller's price.
+ */
+export const AMBOSS_FEE_TIERS: readonly { upToSat: number; ppm: number }[] = [
+  { upToSat: 1_000_000, ppm: 1_500 },
+  { upToSat: 5_000_000, ppm: 1_000 },
+  { upToSat: 50_000_000, ppm: 750 },
+  { upToSat: Number.POSITIVE_INFINITY, ppm: 500 },
+];
+/** This many live offers of a tier's sizes say what Amboss charges there. */
+const FEE_TIER_SAMPLE = 3;
+
+/**
+ * Amboss's fee by order size. From the live offers where they are at hand
+ * (each carries the fee Amboss charges for its size), so that a change of
+ * Amboss's fees doesn't put every price off by it; else as last seen.
+ */
+export function ambossFeeOf(live: { totalSats: number; ambossFee: number }[] = []): (sizeSat: number) => number {
+  let from = 0;
+  const tiers = AMBOSS_FEE_TIERS.map((t) => {
+    const fees = live
+      // (0: the offer names no fee — Amboss's is never nothing.)
+      .filter((o) => o.totalSats > from && o.totalSats <= t.upToSat && o.ambossFee > 0)
+      .map((o) => o.ambossFee)
+      .sort((a, b) => a - b);
+    from = t.upToSat;
+    return { upToSat: t.upToSat, ppm: fees.length >= FEE_TIER_SAMPLE ? quantile(fees, 0.5) : t.ppm };
+  });
+  return (sizeSat) => (tiers.find((t) => sizeSat <= t.upToSat) ?? tiers[tiers.length - 1]).ppm;
+}
 
 /**
  * The statuses of a lease that was paid for and whose channel was opened:
@@ -108,9 +188,9 @@ export const SOLD_LEASE_STATUSES: ReadonlySet<string> = new Set(["ACTIVE", "FINI
 const isSale = (status: string | null | undefined): boolean => !status || SOLD_LEASE_STATUSES.has(status.toUpperCase());
 
 /**
- * The fewest sales a clearing price is read from (clearingFor). Below it the
- * percentiles are a handful of orders: with one sale the 25th, 50th and 75th
- * are that one sale.
+ * The fewest sales a market price is read from. Below it, it would be the
+ * price of a handful of orders (review 2026-11-10, OFFER-3: ONE sale in an
+ * offer's size band, 200 days old, set its whole price).
  */
 export const MIN_CLEARING_SAMPLE = 12;
 
@@ -198,126 +278,207 @@ export function magmaHistoryAgeHours(): number | null {
   return Math.round((Date.now() - state.fetchedAt) / 3_600_000);
 }
 
-const pct = (sorted: number[], q: number): number =>
-  sorted.length ? sorted[Math.min(sorted.length - 1, Math.max(0, Math.round(q * (sorted.length - 1))))] : 0;
-
 function inWindow(days: number): MarketOrder[] {
   if (!state) return [];
   const cutoff = Date.now() - days * DAY;
   return state.orders.filter((o) => o.at >= cutoff);
 }
 
-export interface BandQuery {
-  minSizeSat: number;
-  maxSizeSat: number;
-  /** Normalise prices to this lease length. */
+export interface MarketQuery {
+  /** The lease being priced, in blocks (default: the standard one). */
   blocks?: number;
-  days?: number;
+  /** This node's own sales: not the market's, and left out — or an offer that
+   *  sells cheap would talk its own market price down. */
+  own?: OwnSale[];
+  /** Amboss's fee by order size (ambossFeeOf). */
+  ambossFeePpm?: (sizeSat: number) => number;
 }
 
-/**
- * What the market actually paid for leases our offer could have served.
- *
- * Prices are normalised to ONE lease length before being compared: a 90-day
- * lease costs more in total ppm than a 30-day one at the same annual rate, so
- * mixing them would quietly bias the percentiles by whatever duration mix
- * happened to trade. We compare annual rates and re-express them at our own
- * lease length.
- *
- * Widens the window (30d, then 90d, then 365d) until there are enough orders to
- * say anything, so a quiet fortnight cannot produce a confident wrong number.
- * Every window needs MIN_CLEARING_SAMPLE sales, the widest one too: before,
- * the 365-day window took whatever it found, and ONE sale in an offer's size
- * band — 200 days old, at 0.2 % or at 90 % a year — was the 25th, 50th and
- * 75th percentile at once and set the offer's whole price (review 2026-11-10,
- * OFFER-3: written down to the bare profit floor, or up to the 50,000 ppm
- * limit). Null with fewer: the caller then prices from the sales of every
- * size (clearingOrAll), and says so.
- */
-export function clearingFor(q: BandQuery): ClearingStats | null {
-  if (!state?.orders.length) return null;
-  const blocks = q.blocks ?? DEFAULT_LEASE_BLOCKS;
-  const windows = q.days ? [q.days] : [30, 90, 365];
+interface Sale extends LeaseSale {
+  at: number;
+  blocks: number;
+}
 
-  for (const days of windows) {
-    const pool = inWindow(days).filter((o) => o.sizeSat >= q.minSizeSat && o.sizeSat <= q.maxSizeSat);
-    if (pool.length < MIN_CLEARING_SAMPLE) continue;
+/** A row is this node's own sale: the same order, by its size and time. */
+const isOwn = (o: { at: number; sizeSat: number }, own: OwnSale[]): boolean =>
+  own.some((x) => x.sizeSat === o.sizeSat && Math.abs(x.at - o.at) < 60_000);
 
-    const aprs = pool.map((o) => o.apr).sort((a, b) => a - b);
-    const sizes = pool.map((o) => o.sizeSat).sort((a, b) => a - b);
-    const atOurTerm = (apr: number) => Math.round((apr * blocks * 1_000_000) / BLOCKS_PER_YEAR);
-    return {
-      count: pool.length,
-      windowDays: days,
-      ordersPerMonth: Math.round((pool.length / days) * 30 * 10) / 10,
-      p25Ppm: atOurTerm(pct(aprs, 0.25)),
-      medianPpm: atOurTerm(pct(aprs, 0.5)),
-      p75Ppm: atOurTerm(pct(aprs, 0.75)),
-      medianApr: pct(aprs, 0.5),
-      medianSizeSat: pct(sizes, 0.5),
-      blocks,
-    };
+/** The other sellers' sales, each at what its seller got. */
+function otherSales(q: MarketQuery): Sale[] {
+  const fee = q.ambossFeePpm ?? ambossFeeOf();
+  const own = q.own ?? [];
+  return (
+    (state?.orders ?? [])
+      .filter((o) => !isOwn(o, own))
+      .map((o) => ({ at: o.at, blocks: o.blocks, sizeSat: o.sizeSat, netPpm: o.leasePpm - fee(o.sizeSat) }))
+      // Nothing left for the seller: a node selling to itself, not a price.
+      .filter((s) => s.netPpm > 0)
+  );
+}
+
+/** Leases of one length: within a tenth of it (4,032 blocks count as 4,320). */
+const ofLease = (blocks: number) => (o: { blocks: number }) => Math.abs(o.blocks - blocks) <= blocks * 0.1;
+
+/** The sales of the shortest window (30, 90, 365 days) that has `least` of
+ *  them: a quiet fortnight must not make a confident wrong number. */
+function recent(list: Sale[], least: number): { sales: Sale[]; days: number } | null {
+  for (const days of [30, 90, 365]) {
+    const cutoff = Date.now() - days * DAY;
+    const sales = list.filter((s) => s.at >= cutoff);
+    if (sales.length >= least) return { sales, days };
   }
   return null;
 }
 
-/**
- * What buyers paid for leases an offer of this size band could have served
- * — or, when the band sold fewer than MIN_CLEARING_SAMPLE in a year, what
- * they paid for leases of every size (`allSizes`): a rate a year differs far
- * less between sizes than between a dozen sales and one. Null: no history, or
- * fewer than the sample in the whole market — the caller falls back to the
- * listed offers, or holds.
- */
-export function clearingOrAll(q: BandQuery): ClearingStats | null {
-  const band = clearingFor(q);
-  if (band) return band;
-  const all = clearingFor({ ...q, minSizeSat: 0, maxSizeSat: Number.MAX_SAFE_INTEGER });
-  return all ? { ...all, allSizes: true } : null;
+function priceOf(pool: { sales: Sale[]; days: number }, line: PriceLine, blocks: number, basis: MarketPrice["basis"]): MarketPrice {
+  const sizes = pool.sales.map((s) => s.sizeSat).sort((a, b) => a - b);
+  return {
+    ...line,
+    ...quartilesAroundLine(line, pool.sales),
+    count: pool.sales.length,
+    windowDays: pool.days,
+    ordersPerMonth: Math.round((pool.sales.length / pool.days) * 30 * 10) / 10,
+    medianSizeSat: quantile(sizes, 0.5),
+    smallSat: quantile(sizes, 0.1),
+    largeSat: quantile(sizes, 0.9),
+    blocks,
+    basis,
+  };
 }
 
 /**
- * How much of the real market our size window can serve. This is the number the
- * old code had no way to compute, and it is usually the binding constraint: a
- * 1,0M–1,25M offer can only take about a tenth of the orders that exist, so no
- * amount of price tuning will make it fill.
+ * What the market pays for a lease of `blocks` (see MarketPrice).
+ *
+ * Read from the sales of leases of that length. Not from the rate a year of
+ * every lease, as before: buyers pay about the same for a lease whatever its
+ * length (medians of 90 days: 3,153 ppm for 30 days, 2,007 for 90, 2,828 for
+ * 180) — at the same rate a year, a 90-day offer was priced at three times
+ * what 90-day leases sell for.
+ *
+ * Null: no history, or fewer than MIN_CLEARING_SAMPLE sales in a year in the
+ * whole market — the caller falls back to the listed offers, or holds.
  */
-export function demandFit(minSizeSat: number, maxSizeSat: number, days = 90): DemandFit | null {
-  if (!state?.orders.length) return null;
-  const pool = inWindow(days);
-  if (!pool.length) return null;
-  const matching = pool.filter((o) => o.sizeSat >= minSizeSat && o.sizeSat <= maxSizeSat);
-  const sizes = pool.map((o) => o.sizeSat).sort((a, b) => a - b);
-  const share = (max: number) =>
-    pool.filter((o) => o.sizeSat >= minSizeSat && o.sizeSat <= max).length;
+export function marketPrice(q: MarketQuery = {}): MarketPrice | null {
+  const blocks = q.blocks ?? DEFAULT_LEASE_BLOCKS;
+  const all = otherSales(q);
+  const same = all.filter(ofLease(blocks));
 
-  const candidates = [2_000_000, 3_000_000, 5_000_000, 10_000_000, 20_000_000].filter((c) => c > maxSizeSat);
-  const half = pool.length / 2;
-  let maxSizeForHalf: number | null = null;
-  if (matching.length < half) {
-    // Smallest max_size that would reach half the market, to the nearest 0,5M.
-    for (const o of sizes) {
-      if (share(o) >= half) {
-        maxSizeForHalf = Math.ceil(o / 500_000) * 500_000;
-        break;
-      }
-    }
+  const enough = recent(same, LINE_SAMPLE);
+  if (enough) return priceOf(enough, fitPriceLine(enough.sales) as PriceLine, blocks, "lease");
+
+  const some = recent(same, MIN_CLEARING_SAMPLE);
+  const standard = blocks === DEFAULT_LEASE_BLOCKS ? null : marketPrice({ ...q, blocks: DEFAULT_LEASE_BLOCKS });
+  if (standard) {
+    if (!some) return { ...standard, blocks, basis: "standard_lease" };
+    const levels = some.sales.map((s) => s.netPpm / linePpmAt(standard, s.sizeSat)).sort((a, b) => a - b);
+    const level = quantile(levels, 0.5);
+    return priceOf(some, { ratePpm: Math.round(standard.ratePpm * level), baseSat: Math.round(standard.baseSat * level) }, blocks, "lease_level");
   }
+  if (some) return priceOf(some, fitPriceLine(some.sales) as PriceLine, blocks, "lease");
+  const every = recent(all, MIN_CLEARING_SAMPLE);
+  return every ? priceOf(every, fitPriceLine(every.sales) as PriceLine, blocks, "every_lease") : null;
+}
 
+/** A market price at one channel size. */
+export function clearingAt(market: MarketPrice, sizeSat: number): ClearingStats {
+  const at = linePpmAt(market, sizeSat);
   return {
-    windowDays: days,
-    totalOrders: pool.length,
-    matchingOrders: matching.length,
-    sharePct: Math.round((matching.length / pool.length) * 1000) / 10,
-    reachableOrdersPerMonth: Math.round((matching.length / days) * 30 * 10) / 10,
-    medianOrderSat: pct(sizes, 0.5),
-    maxSizeForHalfMarket: maxSizeForHalf,
-    ladder: candidates.map((c) => ({
-      maxSizeSat: c,
-      sharePct: Math.round((share(c) / pool.length) * 1000) / 10,
-      ordersPerMonth: Math.round((share(c) / days) * 30 * 10) / 10,
-    })),
+    count: market.count,
+    windowDays: market.windowDays,
+    ordersPerMonth: market.ordersPerMonth,
+    p25Ppm: Math.round(at * market.low),
+    medianPpm: Math.round(at),
+    p75Ppm: Math.round(at * market.high),
+    medianApr: ((at / 1_000_000) * BLOCKS_PER_YEAR) / market.blocks,
+    medianSizeSat: market.medianSizeSat,
+    blocks: market.blocks,
+    ratePpm: market.ratePpm,
+    baseSat: market.baseSat,
+    basis: market.basis,
   };
+}
+
+/** Orders this close together are one purchase: a buyer taking several
+ *  channels at once decided once. */
+const ONE_PURCHASE_MS = 20 * 60_000;
+/** Purchases are counted over this many days for how many there are a day. */
+const DEMAND_DAYS = 30;
+
+/** What buyers want of an offer's sizes and lease (its own sales are such
+ *  purchases too). */
+export function demandFor(offer: { minSat: number; maxSat: number; blocks: number }, ambossFeePpm?: MarketQuery["ambossFeePpm"]): Demand {
+  const since = Date.now() - DEMAND_DAYS * DAY;
+  const sales = otherSales({ ambossFeePpm, own: [] })
+    .filter(ofLease(offer.blocks))
+    .filter((s) => s.at >= since && s.sizeSat >= offer.minSat && s.sizeSat <= offer.maxSat)
+    .sort((a, b) => a.at - b.at);
+  const purchases = sales.filter((s, i) => i === 0 || s.at - sales[i - 1].at > ONE_PURCHASE_MS).length;
+  return { perDay: purchases / DEMAND_DAYS, sizeSat: sales.length ? sales.reduce((sum, s) => sum + s.sizeSat, 0) / sales.length : 0 };
+}
+
+/**
+ * The purchases an offer could have served while it was for sale — as its
+ * record has it (magmaPricing lookedAt) — and whether they came to it. As far
+ * as the history goes: it is read every six hours; its own orders are known at
+ * once.
+ *
+ * Every order of this node counts as one that came, whatever became of it: a
+ * buyer chose this offer at this price (review of the package: an order turned
+ * down for want of coins counted as "none came to it", and the price went
+ * down). An order doesn't name its offer: with several, it is the one's that
+ * asked what the order pays and takes its size, else one that asked it, else
+ * of those that take it. One that pays another price than the record has (it
+ * was changed between two looks) came at the price it pays.
+ */
+export function purchasesSeen(
+  offerId: string,
+  now: {
+    log: Record<string, PriceSpan[]>;
+    /** How long before an order its offer may have been seen last (spanAt). */
+    gapMs: number;
+    orders: OwnOrder[];
+    /** This node's own sales, which are in the history too. */
+    own: OwnSale[];
+    blocks: number;
+    ambossFeePpm?: MarketQuery["ambossFeePpm"];
+  },
+): Purchase[] {
+  const spans = now.log[offerId] ?? [];
+  const askedSat = (s: PriceSpan, sizeSat: number) => s.baseFeeSats + (s.feeRatePpm * sizeSat) / 1_000_000;
+  const asked = (o: OwnOrder, s: PriceSpan) => o.feeSat !== null && Math.abs(askedSat(s, o.sizeSat) - o.feeSat) <= 2;
+  const fits = (sizeSat: number, s: PriceSpan) => sizeSat >= s.minSat && sizeSat <= s.maxSat;
+  const match = (o: OwnOrder, s: PriceSpan | null) => (s ? (asked(o, s) ? 2 : 0) + (fits(o.sizeSat, s) ? 1 : 0) : 0);
+  const came = now.orders.flatMap((o): Purchase[] => {
+    const span = spanAt(spans, o.at, now.gapMs);
+    const mine = match(o, span);
+    if (!span || mine === 0 || Object.values(now.log).some((l) => match(o, spanAt(l, o.at, now.gapMs)) > mine)) return [];
+    const paid = o.feeSat === null || asked(o, span) ? 1 : o.feeSat / askedSat(span, o.sizeSat);
+    return Number.isFinite(paid) ? [{ at: o.at, share: span.share * paid, came: true }] : [];
+  });
+  const went = otherSales({ ambossFeePpm: now.ambossFeePpm, own: now.own })
+    .filter(ofLease(now.blocks))
+    .flatMap((o): Purchase[] => {
+      const span = spanAt(spans, o.at, 0);
+      return span && fits(o.sizeSat, span) ? [{ at: o.at, share: span.share, came: false }] : [];
+    });
+  const out: Purchase[] = [];
+  let lastAt = -Infinity;
+  for (const p of [...came, ...went].sort((a, b) => a.at - b.at)) {
+    const same = p.at - lastAt <= ONE_PURCHASE_MS;
+    lastAt = p.at;
+    if (!same) out.push(p);
+    // One of its channels from this offer: the purchase came to it.
+    else if (p.came && !out[out.length - 1].came) out[out.length - 1] = p;
+  }
+  return out;
+}
+
+/** The median size of the orders of the last 90 days (null: none known). */
+export function medianOrderSize(): number | null {
+  const sizes = inWindow(90)
+    .map((o) => o.sizeSat)
+    .sort((a, b) => a - b);
+  return sizes.length ? quantile(sizes, 0.5) : null;
 }
 
 /** The lease length buyers actually ask for most often, for our min_block_length. */
@@ -398,7 +559,14 @@ export function marketActivity(days = 90): { orders: number; perDay: number; win
   };
 }
 
-/** Test seam: load a known history instead of hitting the network. */
+/** Test seam: load a known history instead of hitting the network. Each order's
+ *  `leasePpm` is what its SELLER got; Amboss's fee goes on top, as in the
+ *  history Amboss returns. */
 export function __setHistoryForTests(orders: MarketOrder[]): void {
-  state = { fetchedAt: Date.now(), from: "test", orders: [...orders].sort((a, b) => a.at - b.at) };
+  const fee = ambossFeeOf();
+  const paid = orders.map((o) => {
+    const leasePpm = o.leasePpm + fee(o.sizeSat);
+    return { ...o, leasePpm, apr: (leasePpm * BLOCKS_PER_YEAR) / (o.blocks * 1_000_000) };
+  });
+  state = { fetchedAt: Date.now(), from: "test", orders: paid.sort((a, b) => a.at - b.at) };
 }

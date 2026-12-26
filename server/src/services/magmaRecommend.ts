@@ -10,20 +10,43 @@ import { getMyOffers, getMyOrders, waitingOnYou, type MyOffer, type MyOrder } fr
 import { standardChannelId } from "./leases.js";
 import { errorText as errorMessage } from "./errorText.js";
 import {
-  clearingFor,
-  clearingOrAll,
-  demandFit,
+  ambossFeeOf,
+  clearingAt,
+  demandFor,
   magmaHistoryAgeHours,
   marketActivity,
+  marketPrice,
+  medianOrderSize,
   popularLeaseBlocks,
+  purchasesSeen,
   refreshMagmaHistory,
   standardLeaseBlocks,
   keptLeaseBlocks,
   COMMON_LEASE_BLOCKS,
   DEFAULT_LEASE_BLOCKS,
-  MIN_CLEARING_SAMPLE,
   type ClearingStats,
+  type MarketPrice,
+  type OwnOrder,
+  type OwnSale,
 } from "./magmaHistory.js";
+import {
+  CHEAPER_TOLERANCE,
+  DEARER_TOLERANCE,
+  linePpmAt,
+  modeLevels,
+  nextSearch,
+  priceGap,
+  priceLevels,
+  searchFrom,
+  seenAtLevel,
+  SEARCH_FLOOR,
+  whyNoLower,
+  type PriceSearch,
+  type PriceSpan,
+  type PricingMode,
+  type SearchLook,
+} from "./magmaPricing.js";
+import { cachedPublicBook } from "./magmaEligibility.js";
 import type { OfferFeeCaps } from "./leaseCaps.js";
 
 /**
@@ -41,9 +64,11 @@ import type { OfferFeeCaps } from "./leaseCaps.js";
  * 100% local + Amboss: my offers/orders, my seller score, my LND balances and
  * forwards, the live order book — and, since the Magma rework, Amboss's real
  * completed-order history (services/magmaHistory.ts). Prices are set against
- * what buyers ACTUALLY PAID, not against what other sellers are asking, because
- * Magma's buy call carries no offer id: Amboss picks the seller, so undercutting
- * the order book wins nothing and only gives away margin. No ML, no execution.
+ * what leases ACTUALLY SOLD for, not against what other sellers are asking.
+ * Amboss picks the seller of a purchase, and price is part of the pick: an
+ * offer above the market's price sells next to nothing (measured on the first
+ * live seller, magmaPricing.ts) — so an offer starts just under it and looks
+ * for the price it sells at. No ML, no execution.
  */
 
 export interface MagmaV2Config {
@@ -63,11 +88,17 @@ export interface MagmaV2Config {
   maxSellSizeSat: number;
   onchainReserveSat: number;
   defaultMinBlockLength: number;
-  sellPricingMode: "fast" | "balanced" | "premium" | "auto";
-  /** For "auto": 0 = the low end of what buyers paid (p25), 0.5 = the
-   *  median, 1 = the top (p75) — never below the profit floor (written a
-   *  margin over it, PROFIT_FLOOR_MARGIN). */
-  adaptiveLevel: number;
+  sellPricingMode: PricingMode;
+  /** The autopilot sets the price of this node's offers (selling and
+   *  auto-price on) — all but the operator's (operatorOfferIds): it looks for
+   *  the price each one sells at (magmaPricing nextSearch). */
+  autoPrice: boolean;
+  /** Where each offer's search stands, and what it learns from: when each
+   *  offer was for sale and at which price (the autopilot keeps both) — and
+   *  the longest time between two looks that such a record bridges. */
+  priceSearch: Record<string, PriceSearch>;
+  priceLog: Record<string, PriceSpan[]>;
+  lookGapMs: number;
   minFeeRatePpm: number;
   maxFeeRatePpm: number;
   minRepriceDeltaPpm: number;
@@ -91,19 +122,16 @@ export interface MagmaV2Config {
    *  engine prices the window the upkeep will really write. */
   heldFloorOfferIds: string[];
   /** Orders are pending: the upkeep moves no offer's window (nor is it priced
-   *  for one it won't get). */
+   *  for one it won't get), and no search takes a step. */
   windowsHeld: boolean;
-  /** Per offer: since when the market's base fee has stood at its level and
-   *  differed from the offer's beyond BASE_FEE_TOLERANCE (the autopilot keeps
-   *  the clock, baseFeeDiffers), the offer's base it was started against — a
-   *  clock of another base of the offer's (one moved since) doesn't count —
-   *  and when the autopilot last moved the offer's base (baseFeeFollow). */
-  baseMoves: Record<string, { since?: string; offerBase?: number; movedAt?: string }>;
   /** What the order lane can sell in one channel right now
    *  (Autopilot.sellCapital: the wallet after the reserve and the coins
    *  promised to orders, within what the deploy cap has left). Null: not
    *  known — the wallet after the reserve stands in. */
   sellableNowSat: number | null;
+  /** What it could sell in all, in as many channels as buyers want (the
+   *  same figure without the largest channel's limit). Null: not known. */
+  listableNowSat: number | null;
   /** Does the order lane open this paid order's channel itself
    *  (MagmaDesk.opensItself)? Such an order isn't waiting on you. */
   laneOpens: (orderId: string) => boolean;
@@ -130,15 +158,16 @@ export const MAGMA_V2_DEFAULTS: MagmaV2Config = {
   onchainReserveSat: 250_000,
   defaultMinBlockLength: DEFAULT_LEASE_BLOCKS,
   sellPricingMode: "balanced",
-  adaptiveLevel: 0.5,
+  autoPrice: false,
+  priceSearch: {},
+  priceLog: {},
+  lookGapMs: 6 * 3_600_000,
   minFeeRatePpm: 1,
   maxFeeRatePpm: 50_000,
   minRepriceDeltaPpm: 25,
   relativeRepriceThreshold: 0.1,
-  // (No seller-score premium or discount any more. The score is a result of
-  // completed, on-time orders — Amboss computes it, settings can't raise it —
-  // and below the score/depth gate price was never the lever: pricing it in
-  // only dressed a legacy metric up as a pricing input.)
+  // (No seller-score premium or discount. What a node's score is worth on the
+  // market can't be read off; the search finds the price it sells at.)
   buyDesiredSizeSat: 2_000_000,
   offerFeeCaps: null,
   autoSizeLease: false,
@@ -146,8 +175,8 @@ export const MAGMA_V2_DEFAULTS: MagmaV2Config = {
   operatorOfferIds: [],
   heldFloorOfferIds: [],
   windowsHeld: false,
-  baseMoves: {},
   sellableNowSat: null,
+  listableNowSat: null,
   laneOpens: () => false,
   lastKnownFeePerVbyte: null,
 };
@@ -157,6 +186,12 @@ export const MAGMA_V2_DEFAULTS: MagmaV2Config = {
  * history (segmentFor): with fewer, the market's price is not known.
  */
 export const MIN_LISTED_SAMPLE = 5;
+/**
+ * The smallest channel worth offering, however cheap the chain is: 2 of 1,261
+ * orders of half a year were smaller. (Below it the window's minimum only
+ * followed every small move of the mempool.)
+ */
+const SMALLEST_ORDER_SAT = 250_000;
 
 /**
  * How far one step moves an offer's price when it is read from LISTED offers
@@ -216,26 +251,22 @@ export interface MagmaSellRecommendation {
   state: MagmaSellOfferState;
   shouldReprice: boolean;
   repriceDirection: "up" | "down" | "none";
-  /** How far the price may be from the recommendation before it is rewritten:
-   *  the offer isn't touched for every small move of the market (ppm). */
+  /** How far the price may be from the recommendation, on the side it is on,
+   *  before it is rewritten: the offer isn't touched for every small move of
+   *  the market (ppm, at the representative size). */
   repriceThresholdPpm: number;
-  /** The reprice is for the base fee alone: the offer's price at the
-   *  representative size √(min·max) stays (a price the reprice threshold
-   *  leaves alone), split anew with the market's base — `recommended` is that
-   *  split. */
-  baseOnly?: boolean;
-  /** The base the comparable offers charge (their median; null: no pool). */
-  baseFeeMarketSat?: number | null;
-  /** That base differs from the offer's beyond BASE_FEE_TOLERANCE — the
-   *  autopilot keeps its clock (MagmaV2Config.baseMoves, baseFeeFollow). */
-  baseFeeDiffers?: boolean;
-  /** It differs and the offer's base follows at this time (ISO) — not yet:
-   *  the market's base is settling, or a base move was made < 6 h ago. */
-  baseFeeFollowsAt?: string;
-  /** It differs, and the offer keeps its own: with the market's base its
-   *  smallest order would pay less than its channel costs today — the base
-   *  doesn't follow (Market → Sell says "kept", never "→ X next run"). */
-  baseFeeKept?: boolean;
+  /** What the recommendation asks, as a share of what the market pays (1 = as
+   *  much). Null: no sale history to say what that is. */
+  marketShare: number | null;
+  /** The search for the price this offer sells at, as it stands after this
+   *  look — the autopilot keeps it. Absent: its price isn't the autopilot's,
+   *  or nothing says what the market pays. */
+  search?: PriceSearch;
+  /** What came of the price it has since the search's last step: purchases it
+   *  could have served, and how many came to it — and why it goes no lower
+   *  from here: a step more would be under the profit floor, or this is as low
+   *  as any search goes. (Null: it may go lower; or, in "premium", it holds.) */
+  seen?: { purchases: number; came: number; lowest: ReturnType<typeof whyNoLower> };
   current: { feeRatePpm: number; baseFeeSat: number; effectiveFeePpm: number } | null;
   /** The terms the offer should carry: the price, the lease that price is for
    *  (the one the offer carries after the next write: the standard 4320 —
@@ -277,9 +308,8 @@ export interface MagmaSellRecommendation {
   };
   /** Concrete price points for the UI buttons — for `recommended.minBlockLength`. */
   pricing: { fast: PricePoint; balanced: PricePoint; premium: PricePoint; profitFloor: PricePoint };
-  /** What buyers paid for comparable leases, expressed for this offer's
-   *  lease — of every size (`allSizes`) when the offer's own band sold too
-   *  few. Null: no sale history. */
+  /** What leases like this offer's sold for, at its representative size
+   *  (Amboss's own fee not in it). Null: no sale history. */
   clearing: ClearingStats | null;
   reasons: string[];
   warnings: string[];
@@ -344,8 +374,7 @@ export interface MagmaV2Report {
     routingOpportunityPpmPerYear: number | null;
     adjustedRoutingPpmPerYear: number;
     recommendedMinLeasePpmPerYear: number;
-    pricingMode: "fast" | "balanced" | "premium" | "auto";
-    adaptiveLevel: number;
+    pricingMode: PricingMode;
     /** The lease an offer should promise: the standard one buyers ask for
      *  most (min_block_length is a minimum, so it serves longer ones too). */
     standardLeaseBlocks: number;
@@ -386,7 +415,7 @@ export interface MagmaV2Report {
     /** Of those, the paid ones waiting for the operator to open their
      *  channel (the lane doesn't open them): their Open click, not a decision. */
     pendingSellerOpens: number;
-    /** Real completed Magma orders from Amboss, for our own size band. */
+    /** What 30-day leases sold for, at your offer's representative size. */
     clearing: ClearingStats | null;
     /** Market-wide activity, so "nothing sells" can be told from "we don't sell". */
     marketActivity: { orders: number; perDay: number; windowDays: number } | null;
@@ -419,76 +448,6 @@ function pct(sorted: number[], q: number): number {
 }
 const median = (arr: number[]) => pct([...arr].sort((a, b) => a - b), 0.5);
 
-/** How far an offer's own base fee may sit from the market's before the
- *  engine prices it with the market's: more than 50 sat AND more than 20 % of
- *  the market's base. Inside that band the offer keeps its base, so a median
- *  that moves a little (one offer listed or gone) never rewrites it. */
-export const BASE_FEE_TOLERANCE = { minSats: 50, share: 0.2 } as const;
-
-/** How the offer's base follows the market's (2026-10-25: a day's hold kept
- *  the 0 that 0.8.0 left on the live offer for 24 h, and every ordinary move
- *  waited as long):
- *  - far off — the offer's base under half the market's, or over twice it
- *    (0 among them) — it follows at once;
- *  - else once the market's base has stayed where it is (within
- *    BASE_FEE_TOLERANCE of the level it moved to) for BASE_FEE_STABLE_MS:
- *    a small segment's median, flipped back and forth by one listing, is
- *    never followed;
- *  - either way at most one base move per BASE_FEE_MOVE_GAP_MS;
- *  - a base that moved within BASE_FEE_RESETTLE_WINDOW_MS follows only a level
- *    that has held for BASE_FEE_RESETTLE_MS, far off or not (0 excepted): the
- *    median of a few offers jumps between two levels, and 284 ↔ 852 is "far
- *    off" both ways. The live offer's base moved every 6–9 h for days
- *    (2026-11-02 to 11-08) while the price at its representative size stayed. */
-export const BASE_FEE_STABLE_MS = 90 * 60_000;
-export const BASE_FEE_MOVE_GAP_MS = 6 * 3_600_000;
-export const BASE_FEE_FAR_FACTOR = 2;
-export const BASE_FEE_RESETTLE_MS = 12 * 3_600_000;
-export const BASE_FEE_RESETTLE_WINDOW_MS = 24 * 3_600_000;
-
-/** When an offer's base follows the market's (null: now), or why not yet. */
-export function baseFeeFollow(
-  own: number,
-  market: number,
-  clock: { since?: string; movedAt?: string } | undefined,
-  nowMs: number,
-): { at: number | null; why: "far" | "stable" | "gap" | "settling" | "resettling" } {
-  const movedMs = clock?.movedAt ? Date.parse(clock.movedAt) : NaN;
-  const dayEnd = movedMs + BASE_FEE_RESETTLE_WINDOW_MS;
-  const justMoved = Number.isFinite(movedMs) && nowMs < dayEnd && own > 0;
-  const farOff = own * BASE_FEE_FAR_FACTOR < market || own > market * BASE_FEE_FAR_FACTOR;
-  const far = !justMoved && farOff;
-  const gapEnd = Number.isFinite(movedMs) ? movedMs + BASE_FEE_MOVE_GAP_MS : -Infinity;
-  const sinceMs = clock?.since ? Date.parse(clock.since) : NaN;
-  // Without a clock the market's base is seen for the first time now.
-  const since = Number.isFinite(sinceMs) ? sinceMs : nowMs;
-  // Moved within the day: 12 h at the level, or the plain rule once the day is
-  // over, whichever comes first.
-  const stableEnd = justMoved
-    ? Math.min(since + BASE_FEE_RESETTLE_MS, farOff ? dayEnd : Math.max(dayEnd, since + BASE_FEE_STABLE_MS))
-    : since + BASE_FEE_STABLE_MS;
-  const due = far ? gapEnd : Math.max(gapEnd, stableEnd);
-  if (due <= nowMs) return { at: null, why: far ? "far" : "stable" };
-  // Held by the gap after its last base move, or while the market's settles.
-  return { at: due, why: far || gapEnd >= stableEnd ? "gap" : justMoved ? "resettling" : "settling" };
-}
-
-/**
- * The base fee an offer is priced with: the market's — the median base of the
- * comparable offers (the segment) — not whatever the offer happens to hold.
- * 0.8.0's size-only writes reset offers' bases to 0 (Amboss resets what an
- * update leaves out), and the engine kept the base an offer had: the live
- * offer stayed at 4,445 ppm + 0 sat while 95 of 97 listed offers charged a
- * base (median 568 sat). An offer's own base stands while it is within
- * BASE_FEE_TOLERANCE of the market's. With no comparable offer: the offer's
- * own base, or 1,000 sat for a new one.
- */
-export function preferredBaseFeeSats(current: number | null, market: number | null): number {
-  if (market === null) return current ?? 1000;
-  if (current === null) return market;
-  const tolerance = Math.max(BASE_FEE_TOLERANCE.minSats, market * BASE_FEE_TOLERANCE.share);
-  return Math.abs(current - market) <= tolerance ? current : market;
-}
 // One decimal unless the number is genuinely round, so a 1,0M–1,25M window can
 // never print as the meaningless "1M–1M".
 const sizeLabel = (n: number): string => {
@@ -694,6 +653,7 @@ export async function getMagmaRecommendations(
   // there is nothing of yours to read: no problem. LND's on-chain balance is
   // what every capital figure stands on: without it there is no report.
   const readProblems: string[] = [];
+  let ordersRead = !!apiKey;
   const failedRead = <T>(what: string, fallback: T) => (err: unknown): T => {
     readProblems.push(`${what} (${errorMessage(err)})`);
     return fallback;
@@ -703,11 +663,11 @@ export async function getMagmaRecommendations(
     getMyOffers(apiKey, ownKey).catch(
       apiKey ? failedRead("your offers couldn't be read from Amboss — the page can't tell whether you have one", [] as MyOffer[]) : () => [] as MyOffer[],
     ),
-    getMyOrders(apiKey, ownKey).catch(
-      apiKey
-        ? failedRead("your orders couldn't be read from Amboss — pending orders and your sales aren't counted", { orders: [] as MyOrder[], pendingSeller: 0 })
-        : () => ({ orders: [] as MyOrder[], pendingSeller: 0 }),
-    ),
+    getMyOrders(apiKey, ownKey).catch((err: unknown) => {
+      const none = { orders: [] as MyOrder[], pendingSeller: 0 };
+      ordersRead = false;
+      return apiKey ? failedRead("your orders couldn't be read from Amboss — pending orders and your sales aren't counted", none)(err) : none;
+    }),
     getChannelsView(lnd),
     getChainBalance({ lnd }).catch((err: unknown) => {
       throw new Error(`LND's on-chain balance couldn't be read (${errorMessage(err)}) — the capital this node could sell is unknown`);
@@ -745,10 +705,8 @@ export async function getMagmaRecommendations(
     cfg.defaultOpenCostSat = Math.ceil(lastKnownFeePerVbyte * cfg.openTxVbytes);
     cfg.defaultCloseCostSat = Math.ceil(lastKnownFeePerVbyte * cfg.closeTxVbytes);
   }
-  // The order lane's accept floor at today's fee rate: a base change never lets
-  // an offer's smallest order pay less than that (buildSell).
+  // The order lane's accept floor at today's fee rate.
   const acceptFloorSat = saleAcceptFloorSats(onchainFeePerVbyte ?? lastKnownFeePerVbyte, cfg.serviceFeeRate);
-  const nowMs = Date.now();
 
   // ── Routing opportunity cost — yield ON CAPITAL (shared node-economics model).
   const fees30 = flow?.totalFeesEarnedSats ?? 0;
@@ -764,15 +722,13 @@ export async function getMagmaRecommendations(
   const mySellerScore = offers.find((o) => o.sellerPubkey === ownKey)?.sellerScore ?? null;
   const deployableCapitalSat = Math.max(0, chain.chain_balance - cfg.onchainReserveSat);
 
-  // ── Size window ───────────────────────────────────────────────────────────
-  // Computed up front because the "create a new offer" recommendation needs it:
-  // it used to open with a flat 1M floor, which is how a brand-new offer was born
-  // into the same too-narrow window that keeps the current one idle.
-  const preClearing = clearingFor({
-    minSizeSat: 0,
-    maxSizeSat: Number.MAX_SAFE_INTEGER,
-    blocks: cfg.defaultMinBlockLength,
-  });
+  // ── What the market pays ──────────────────────────────────────────────────
+  // From the leases other sellers sold: this node's own sales are not the
+  // market's price, and Amboss's own fee is not the seller's.
+  const ownOrder = (o: MyOrder): OwnOrder => ({ at: Date.parse(o.createdAt), sizeSat: o.sizeSats, feeSat: o.feePartsSats || o.feeSats || null });
+  const own: OwnSale[] = myOrders.filter((o) => o.sold).map(ownOrder);
+  const ambossFeePpm = ambossFeeOf(cachedPublicBook(ownKey)?.book.offers);
+  const standardMarket = marketPrice({ blocks: cfg.defaultMinBlockLength, own, ambossFeePpm });
 
   // ── economics for a given price ──
   const economics = (sizeSat: number, minBlockLength: number, effectiveFeePpm: number) => {
@@ -797,20 +753,21 @@ export async function getMagmaRecommendations(
     };
   };
 
-  // Smallest channel whose lease fee, at the price the market actually pays, still
+  // Smallest channel whose lease fee, at the price the market pays, still
   // covers opening and closing it plus the minimum profit. It moves with the
   // mempool, which is exactly why it cannot be the hardcoded 1M it used to be:
-  // at 1 sat/vB that is 200k, at 50 sat/vB it is several million.
+  // at 1 sat/vB it is the smallest one worth offering, at 50 sat/vB several
+  // million.
   const sellWindow = (() => {
-    const clearPpm = preClearing?.medianPpm ?? 0;
-    const costToServe =
-      cfg.defaultOpenCostSat + (cfg.includeCloseCost ? cfg.defaultCloseCostSat : 0) + cfg.minNetLeaseProfitSat;
-    const minViable =
-      clearPpm > 0
-        ? Math.ceil(costToServe / ((clearPpm / 1_000_000) * (1 - cfg.serviceFeeRate)) / 50_000) * 50_000
-        : cfg.minSellSizeSat;
-    // The ceiling is whatever capital allows. Every sat of headroom buys reach:
-    // the median real order is several times what a 1M–1,25M window can take.
+    const cost = saleCostFloorSats({
+      onchainOpenCostSat: cfg.defaultOpenCostSat,
+      onchainCloseCostSat: cfg.includeCloseCost ? cfg.defaultCloseCostSat : 0,
+      minNetLeaseProfitSat: cfg.minNetLeaseProfitSat,
+      serviceFeeRate: cfg.serviceFeeRate,
+    });
+    const paysFrom = standardMarket ? minSizeCoveringSat(standardMarket.ratePpm, standardMarket.baseSat, cost) : Number.POSITIVE_INFINITY;
+    const minViable = Number.isFinite(paysFrom) ? Math.max(SMALLEST_ORDER_SAT, Math.ceil(paysFrom / 50_000) * 50_000) : cfg.minSellSizeSat;
+    // The ceiling is whatever capital allows: every sat of headroom buys reach.
     // (Not more than can be sold now: on a big wallet with the cap nearly used,
     // an offer was priced for a window its upkeep would never write.)
     const ceiling = clamp(Math.min(deployableCapitalSat, cfg.sellableNowSat ?? Number.POSITIVE_INFINITY), 0, cfg.maxSellSizeSat);
@@ -831,11 +788,9 @@ export async function getMagmaRecommendations(
   };
 
   // Comparable-offer segment + percentiles (effective ppm at our representative
-  // size), each ask expressed for `leaseBlocks` — the lease the offer being
-  // priced carries — as the clearing history is: an ask is the price of its
-  // own minimum lease, so a 30-day ask of 3,000 ppm is the rate of a 9,000 ppm
-  // 90-day one. (Unscaled, a 90-day offer's floor was held against 30-day
-  // asks: "above the market" — "may not fill" — at a third of its market.)
+  // size): the offers with the lease of the one being priced, where there are
+  // enough of them. (Not scaled from one lease to another: buyers pay about
+  // the same for a lease whatever its length, magmaHistory marketPrice.)
   //
   // Which listings count (review 2026-11-10, OFFER-7): priced ones, with a
   // lease the market trades (COMMON_LEASES), of a seller Amboss gives a score
@@ -848,14 +803,15 @@ export async function getMagmaRecommendations(
   const comparable = offers.filter((o) => (o.feeRatePpm > 0 || o.baseFeeSats > 0) && COMMON_LEASES.has(o.minBlockLength) && o.sellerScore > 0);
   const segmentFor = (repSize: number, myMin: number, myMax: number, leaseBlocks: number) => {
     const overlaps = (o: MagmaOffer) => o.maxSizeSats >= myMin && o.minSizeSats <= myMax;
-    let pool = comparable.filter(overlaps);
+    const sameLease = comparable.filter((o) => o.minBlockLength === leaseBlocks);
+    const ofLease = sameLease.length >= MIN_LISTED_SAMPLE ? sameLease : comparable;
+    let pool = ofLease.filter(overlaps);
     let fallbackLevel: "size_band" | "all_offers" = "size_band";
     if (pool.length < MIN_LISTED_SAMPLE) {
-      pool = comparable;
+      pool = ofLease;
       fallbackLevel = "all_offers";
     }
-    const askAt = (o: MagmaOffer) =>
-      effectiveAt(o.feeRatePpm, o.baseFeeSats, repSize) * (o.minBlockLength > 0 ? leaseBlocks / o.minBlockLength : 1);
+    const askAt = (o: MagmaOffer) => effectiveAt(o.feeRatePpm, o.baseFeeSats, repSize);
     const effs = pool.map(askAt).sort((a, b) => a - b);
     const scores = pool.map((o) => o.sellerScore);
     const competitorEffs = pool
@@ -876,7 +832,6 @@ export async function getMagmaRecommendations(
       effs,
     };
   };
-  const interp = (a: number, b: number, t: number) => a + (b - a) * clamp(t, 0, 1);
   // The lease every offer should promise (D7), and the routing-fee promise.
   const standardLease = standardLeaseBlocks();
   // The lease most sales carried lately: information — no offer is moved to it.
@@ -940,13 +895,10 @@ export async function getMagmaRecommendations(
         : null;
     const minSize = sized?.minSizeSats ?? offer?.minSizeSats ?? sellWindow.min;
     const maxSize = sized?.maxSizeSats ?? offer?.maxSizeSats ?? sellWindow.max;
-    // Priced for the lease the offer carries after the next write: a 90-day
-    // lease ties the capital up three times as long as a 30-day one, so its
-    // profit floor and the clearing price at the same rate a year are about
-    // three times as high. (For a while every offer was priced for the
-    // standard 30 days: a 90-day offer kept on purpose was auto-priced — and
-    // its price buttons filled — at the 30-day price, below the profit floor
-    // of the lease it actually promises.)
+    // Priced for the lease the offer carries after the next write: at what
+    // leases of that length sell for, over that length's profit floor — a
+    // 90-day lease ties the capital up three times as long as a 30-day one, so
+    // its floor is about three times as high (its price is not, marketPrice).
     const minBlock = pricingLease(offer);
     const repSize = Math.round(Math.sqrt(Math.max(minSize, 1) * Math.max(maxSize, minSize)));
     const seg = segmentFor(repSize, minSize, maxSize, minBlock);
@@ -954,37 +906,21 @@ export async function getMagmaRecommendations(
     // "doesn't beat routing" by a rounding (review 2026-10-25).
     const floorEff = Math.ceil(profitFloorEffectivePpm(repSize, minBlock));
 
-    // ── Target price ──────────────────────────────────────────────────────────
-    // Priced against what the market actually PAYS, not what sellers ask.
-    //
-    // The old logic read percentiles off the live order book and, in "fast"
-    // mode, undercut the cheapest listing by 1 ppm. Two things make that wrong:
-    // listings are asks that nobody has to accept, and — decisively — Magma's
-    // buy call carries no offer id at all. Amboss matches the seller. Being the
-    // cheapest listing wins nothing; it only gives away the margin on the order
-    // you do get matched with.
-    //
-    // So the price ladder now comes from the real fill history when we have it,
-    // and the listed percentiles are only a fallback for when Amboss's history
-    // endpoint is unreachable.
-    //
-    // The sales of the offer's own size band — or, where that band sold fewer
-    // than MIN_CLEARING_SAMPLE in a year, the sales of every size
-    // (clearingOrAll; review 2026-11-10, OFFER-3: one sale in the band set
-    // the whole price). Without any history the listed offers stand in, but
-    // only as a sample to be trusted (segmentFor); with neither, what the
-    // market pays is not known (`ladder` null) and the offer's price stays.
-    const clearing = clearingOrAll({ minSizeSat: minSize, maxSizeSat: maxSize, blocks: minBlock });
+    // ── What the market pays, and what this offer asks ─────────────────────────
+    // The price of the leases other sellers sold (marketPrice): a rate and a
+    // base fee that hold for every channel size — the offer is written with
+    // both, so its price is right at each size it takes, whatever its window.
+    // Without any sale history the listed offers stand in, but only as a
+    // sample to be trusted (segmentFor); with neither, what the market pays
+    // is not known (`ladder` null) and the offer's price stays.
+    const market = marketPrice({ blocks: minBlock, own, ambossFeePpm });
+    const clearing = market ? clearingAt(market, repSize) : null;
     const ladder = clearing
       ? { low: clearing.p25Ppm, mid: clearing.medianPpm, high: clearing.p75Ppm }
       : seg.trusted
         ? { low: seg.p25, mid: seg.median, high: seg.p75 }
         : null;
-
-    // A hard floor at the 25th percentile of REAL fills. Even the most aggressive
-    // setting may not price below what a quarter of the market comfortably gets,
-    // because cheapness is not what wins the match.
-    const clearingFloor = clearing ? clearing.p25Ppm : 0;
+    const pricingMode = cfg.sellPricingMode;
 
     const current = offer
       ? {
@@ -994,107 +930,155 @@ export async function getMagmaRecommendations(
         }
       : null;
 
-    let modeTarget: number | null = !ladder
-      ? null
-      : cfg.sellPricingMode === "fast"
-        ? ladder.low
-        : cfg.sellPricingMode === "premium"
-          ? ladder.high
-          : cfg.sellPricingMode === "auto"
-            ? Math.round(interp(ladder.low, ladder.high, cfg.adaptiveLevel))
-            : ladder.mid;
+    // The profit floor as a price is written with its margin (PROFIT_FLOOR_MARGIN).
+    const floorWritten = Math.ceil(floorEff * PROFIT_FLOOR_MARGIN);
+    /** A price, and what it stands on: its share of the market's (null: read
+     *  from listed offers), and whether the profit floor sets it. */
+    type Priced = PricePoint & { share: number | null; atFloor: boolean };
+    const atShare = (m: MarketPrice, want: number): Priced => {
+      const share = Math.max(want, floorWritten / linePpmAt(m, repSize));
+      const feeRatePpm = clamp(Math.round(m.ratePpm * share), cfg.minFeeRatePpm, cfg.maxFeeRatePpm);
+      const baseFeeSat = Math.round(m.baseSat * share);
+      const effectiveFeePpm = Math.round(effectiveAt(feeRatePpm, baseFeeSat, repSize));
+      return { feeRatePpm, baseFeeSat, effectiveFeePpm, leaseApy: economics(repSize, minBlock, effectiveFeePpm).leaseApy, share, atFloor: share > want };
+    };
+    // From listed offers: an offer keeps its base fee, a new one gets their
+    // median (a handful of listings moves no base), the rate makes up the rest.
+    const listedBase = offer ? offer.baseFeeSats : seg.trusted ? seg.baseMed : 1000;
+    const atEffective = (want: number): Priced => ({
+      ...pricePointFrom(Math.max(floorWritten, want), repSize, listedBase, minBlock),
+      share: null,
+      atFloor: floorWritten >= want,
+    });
+    let listedTarget = !ladder ? (current?.effectiveFeePpm ?? 0) : pricingMode === "fast" ? ladder.low : pricingMode === "premium" ? ladder.high : ladder.mid;
     // Read from listed offers, one step moves the price a quarter at most
     // (LISTED_MOVE_CAP): the next step goes on from there — the autopilot
     // takes one every LISTED_MOVE_HOLD_MS.
     let moveCapped = false;
-    if (!clearing && modeTarget !== null && current) {
-      const capped = Math.round(clamp(modeTarget, current.effectiveFeePpm * (1 - LISTED_MOVE_CAP), current.effectiveFeePpm * (1 + LISTED_MOVE_CAP)));
-      moveCapped = capped !== modeTarget;
-      modeTarget = capped;
+    if (!market && ladder && current) {
+      const capped = Math.round(clamp(listedTarget, current.effectiveFeePpm * (1 - LISTED_MOVE_CAP), current.effectiveFeePpm * (1 + LISTED_MOVE_CAP)));
+      moveCapped = capped !== listedTarget;
+      listedTarget = capped;
     }
+    /** The price at a share of the market's. */
+    const priceAt = (level: number): Priced => (market ? atShare(market, level) : atEffective(listedTarget));
 
-    // The profit floor as a price is written with its margin (PROFIT_FLOOR_MARGIN).
-    const floorWritten = Math.ceil(floorEff * PROFIT_FLOOR_MARGIN);
-    // Market unknown: the price the offer has (a new one: the floor).
-    const targetEff = Math.max(floorWritten, clearingFloor, modeTarget ?? current?.effectiveFeePpm ?? 0);
-
-    // ── Base fee ──────────────────────────────────────────────────────────────
-    // The market's: the median base of the comparable offers (none without a
-    // sample of them to be trusted — a handful of listings moves no base).
-    // An offer keeps its own while that is within BASE_FEE_TOLERANCE of
-    // it — and until baseFeeFollow says it follows: at once when far off,
-    // else once the market's base has held for BASE_FEE_STABLE_MS (a median
-    // one listing moves back and forth is never followed), at most one move
-    // per BASE_FEE_MOVE_GAP_MS. Nor where
-    // the market's base would let the offer's smallest order pay less than
-    // opening and closing its channel costs at today's fee rate (the order
-    // lane's accept floor, which would turn such orders down) while its own
-    // base doesn't: the base is spread over the whole size range — the price
-    // stays put only at the representative size √(min·max), and a lower base
-    // charges small orders less.
-    const marketBase = seg.trusted ? seg.baseMed : null;
-    const baseDiffers = !!offer && marketBase !== null && preferredBaseFeeSats(offer.baseFeeSats, marketBase) !== offer.baseFeeSats;
-    // The clock of this difference only: one started against another base of
-    // the offer's — before a base move, or an edit — is not.
-    const clock = offer ? cfg.baseMoves[offer.id] : undefined;
-    const baseSince = clock && clock.offerBase === offer?.baseFeeSats ? clock.since : undefined;
-    const follow =
-      baseDiffers && offer && marketBase !== null
-        ? baseFeeFollow(offer.baseFeeSats, marketBase, { since: baseSince, movedAt: clock?.movedAt }, nowMs)
-        : null;
-    const baseHeld = baseDiffers && follow !== null && follow.at !== null;
-    let baseFee = !offer ? preferredBaseFeeSats(null, marketBase) : baseDiffers && !baseHeld && marketBase !== null ? marketBase : offer.baseFeeSats;
-    const feeAtMinSat = (p: PricePoint) => orderFeeSat(p.feeRatePpm, p.baseFeeSat, minSize);
-    let baseRefusedSat: number | null = null;
-    if (offer && baseFee !== offer.baseFeeSats) {
-      for (const eff of current ? [targetEff, current.effectiveFeePpm] : [targetEff]) {
-        const moved = feeAtMinSat(pricePointFrom(eff, repSize, baseFee, minBlock));
-        const kept = feeAtMinSat(pricePointFrom(eff, repSize, offer.baseFeeSats, minBlock));
-        if (moved < acceptFloorSat && moved < kept) baseRefusedSat = Math.floor(moved);
+    /**
+     * Which way the offer's price has to go — null: near enough to stay. The
+     * market's price is held to closely, at the sizes orders have: too dear
+     * by a little sells nothing (DEARER_TOLERANCE, CHEAPER_TOLERANCE). A
+     * price set by the profit floor, which moves with the mempool, or read
+     * from listed offers, is not rewritten for every small move of either.
+     */
+    const sizes = market ? [market.smallSat, repSize, market.largeSat].map((x) => clamp(x, minSize, maxSize)) : [];
+    const coarseThreshold = (p: Priced) => Math.max(cfg.minRepriceDeltaPpm, p.effectiveFeePpm * cfg.relativeRepriceThreshold);
+    const moveTo = (p: Priced): "up" | "down" | null => {
+      if (!current) return null;
+      if (p.share !== null && !p.atFloor) {
+        const gap = priceGap({ ratePpm: current.feeRatePpm, baseSat: current.baseFeeSat }, { ratePpm: p.feeRatePpm, baseSat: p.baseFeeSat }, sizes);
+        return gap.dearer > DEARER_TOLERANCE ? "down" : gap.cheaper > CHEAPER_TOLERANCE ? "up" : null;
       }
-      if (baseRefusedSat !== null) baseFee = offer.baseFeeSats;
-    }
-
-    let recommended = pricePointFrom(targetEff, repSize, baseFee, minBlock);
-    let recEcon = economics(repSize, minBlock, recommended.effectiveFeePpm);
-    let beatsRouting = recEcon.leasePpmPerYear >= recommendedMinLeasePpmPerYear;
-
-    // The buttons' prices: the market's ladder, none under the floor with its
-    // margin; with no market known, the price the offer has. "Profit floor"
-    // is the bare floor — the lowest price that still pays.
-    const atLeastFloor = (n: number) => Math.max(floorWritten, clearingFloor, n);
-    const unknownAt = current?.effectiveFeePpm ?? 0;
-    const pricing = {
-      fast: pricePointFrom(atLeastFloor(ladder?.low ?? unknownAt), repSize, baseFee, minBlock),
-      balanced: pricePointFrom(atLeastFloor(ladder?.mid ?? unknownAt), repSize, baseFee, minBlock),
-      premium: pricePointFrom(atLeastFloor(ladder?.high ?? unknownAt), repSize, baseFee, minBlock),
-      profitFloor: pricePointFrom(Math.max(floorEff, clearingFloor), repSize, baseFee, minBlock),
+      const delta = p.effectiveFeePpm - current.effectiveFeePpm;
+      return delta > coarseThreshold(p) ? "up" : delta < -coarseThreshold(p) ? "down" : null;
     };
+
+    // ── The search for the price it sells at ──────────────────────────────────
+    // For an offer the autopilot prices, where its search stands is the price.
+    // The search takes its step here (nextSearch) — from what the offer has
+    // seen (purchasesSeen) and the sales this report has read anyway — and the
+    // autopilot keeps the result (`search`). No step while an order is being
+    // served, the orders couldn't be read, or LND gives no fee estimate (no
+    // price moves then).
+    const kept = offer ? cfg.priceSearch[offer.id] : undefined;
+    let search = offer && market && cfg.autoPrice && !cfg.operatorOfferIds.includes(offer.id) ? searchFrom(kept, pricingMode, market) : undefined;
+    let seen: MagmaSellRecommendation["seen"];
+    let stepped: "up" | "down" | null = null;
+    if (offer && market && search) {
+      const purchases = purchasesSeen(offer.id, { log: cfg.priceLog, gapMs: cfg.lookGapMs, orders: myOrders.map(ownOrder), own, blocks: minBlock, ambossFeePpm });
+      const floorShare = floorWritten / linePpmAt(market, repSize);
+      // A node's one offer lists again what its wallet gets back.
+      const stockSat = myOffers.length === 1 && cfg.autoRelist ? (cfg.listableNowSat ?? offer.availableSats) : offer.availableSats;
+      const look: SearchLook = {
+        nowMs: Date.now(),
+        mode: pricingMode,
+        market,
+        floorShare,
+        stockSat,
+        minSat: minSize,
+        demand: demandFor({ minSat: minSize, maxSat: Math.min(maxSize, stockSat), blocks: minBlock }, ambossFeePpm),
+        purchases,
+        // (And a day until its channel is closed and the coins are back.)
+        leaseDays: leaseDays(minBlock) + 1,
+      };
+      if (ordersRead && !feeEstimateMissing && !cfg.windowsHeld) {
+        const next = nextSearch(kept, look);
+        if (next.moved !== search.moved) stepped = next.moved?.dir ?? null;
+        search = next;
+      }
+      seen = { ...seenAtLevel(search, purchases, look.nowMs), lowest: whyNoLower(search, look) };
+    }
+    const recommended = priceAt(search?.level ?? (market ? priceLevels(pricingMode, market).start : 0));
+    const recEcon = economics(repSize, minBlock, recommended.effectiveFeePpm);
+    const beatsRouting = recEcon.leasePpmPerYear >= recommendedMinLeasePpmPerYear;
+
+    // The buttons' prices: each mode's own, none under the floor with its
+    // margin; with no market known, the price the offer has. "Lowest" is as
+    // far as the search would ever go.
+    const point = ({ feeRatePpm, baseFeeSat, effectiveFeePpm, leaseApy }: Priced): PricePoint => ({ feeRatePpm, baseFeeSat, effectiveFeePpm, leaseApy });
+    const levels = market ? modeLevels(market) : null;
+    const unknownAt = current?.effectiveFeePpm ?? 0;
+    const pricing =
+      market && levels
+        ? {
+            fast: point(atShare(market, levels.fast)),
+            balanced: point(atShare(market, levels.balanced)),
+            premium: point(atShare(market, levels.premium)),
+            profitFloor: point(atShare(market, SEARCH_FLOOR)),
+          }
+        : {
+            fast: point(atEffective(ladder?.low ?? unknownAt)),
+            balanced: point(atEffective(ladder?.mid ?? unknownAt)),
+            premium: point(atEffective(ladder?.high ?? unknownAt)),
+            profitFloor: point(atEffective(0)),
+          };
 
     // Where would my current price rank among comparable offers?
     const myRank = current ? seg.effs.filter((e) => e < current.effectiveFeePpm).length + 1 : null;
 
     const reasons: string[] = [];
     const warnings: string[] = [];
-    if (clearing?.allSizes) {
+    const share = (x: number) => `${Math.round(x * 100)}%`;
+    const days = leaseDays(minBlock);
+    if (market) {
+      const whose =
+        market.basis === "every_lease"
+          ? `${market.count} leases of every length`
+          : market.basis === "standard_lease"
+            ? `${market.count} ${leaseDays(DEFAULT_LEASE_BLOCKS)}-day leases`
+            : `${market.count} ${days}-day leases`;
       reasons.push(
-        `priced to ${clearing.count} real sales of every size over ${clearing.windowDays}d — buyers actually paid ${clearing.p25Ppm}–${clearing.p75Ppm} ppm, median ${clearing.medianPpm}`,
+        `the market pays about ${market.ratePpm} ppm + ${market.baseSat} sat for a ${days}-day lease — what other sellers got for ${whose} sold in ${market.windowDays} days, Amboss's own fee not in it`,
       );
-      warnings.push(
-        `fewer than ${MIN_CLEARING_SAMPLE} leases sold in your ${sizeBandLabel(minSize, maxSize)} band in a year — the clearing price comes from the sales of every size`,
-      );
-    } else if (clearing) {
-      reasons.push(
-        `priced to ${clearing.count} real sales in your ${sizeBandLabel(minSize, maxSize)} band over ${clearing.windowDays}d — buyers actually paid ${clearing.p25Ppm}–${clearing.p75Ppm} ppm, median ${clearing.medianPpm}`,
-      );
-      if (clearing.windowDays > 30)
-        warnings.push(
-          `few sales in your size band lately — the clearing price comes from a ${clearing.windowDays}-day window`,
-        );
+      if (recommended.atFloor)
+        reasons.push(`your profit floor (${floorEff} ppm effective) sets the price, not the market: ${share(recommended.share ?? 1)} of what the market pays`);
+      else if (search?.moved) reasons.push(`priced at ${share(recommended.share ?? 1)} of the market's price — last step ${search.moved.dir}: ${search.moved.why}`);
+      else reasons.push(`priced at ${share(recommended.share ?? 1)} of the market's price`);
+      if (market.basis === "standard_lease")
+        warnings.push(`hardly any ${days}-day lease was sold in a year — priced as a ${leaseDays(DEFAULT_LEASE_BLOCKS)}-day one, which is what buyers paid for longer leases too`);
+      else if (market.windowDays > 30) warnings.push(`few ${market.basis === "every_lease" ? "" : `${days}-day `}leases sold lately — the market's price comes from the last ${market.windowDays} days`);
+      // What the coins earn while they are bound: buyers pay about the same
+      // for a longer lease (E4: the length stays the operator's choice).
+      if (standardMarket && minBlock > standardLease && offer) {
+        const perDay = linePpmAt(market, repSize) / minBlock / (linePpmAt(standardMarket, repSize) / standardLease);
+        if (perDay < 0.9)
+          warnings.push(
+            `a ${days}-day lease sells for about ${Math.round(linePpmAt(market, repSize))} ppm, a ${leaseDays(standardLease)}-day one for ${Math.round(linePpmAt(standardMarket, repSize))} — for each day your coins are bound, the longer one brings ${share(1 - perDay)} less`,
+          );
+      }
     } else if (ladder) {
       reasons.push(`priced against ${seg.count} listed offers in your ${sizeBandLabel(minSize, maxSize)} band`);
       warnings.push(
-        "no Amboss sale history available — falling back to LISTED prices, which are asks and tend to sit below what actually clears",
+        "no Amboss sale history available — falling back to LISTED prices, which are what sellers ask, not what buyers paid",
       );
       if (moveCapped)
         reasons.push(
@@ -1107,10 +1091,6 @@ export async function getMagmaRecommendations(
         }`,
       );
     }
-    // (No "size, not price, is what keeps this offer idle" any more: measured
-    // on the live book, offers of small, low-score sellers did not sell
-    // whatever their window or price — see the eligibility check. Size and
-    // price are offer hygiene; Amboss picks sellers by track record.)
     if (offer && minBlock !== offer.minBlockLength) {
       reasons.push(
         `priced for a ${minBlock}-block (${leaseDays(minBlock)}-day) lease — the one ${
@@ -1141,24 +1121,12 @@ export async function getMagmaRecommendations(
     if (mySellerScore == null) warnings.push("your seller score isn't visible yet (it appears once this node lists an offer)");
     // Per sale: what one lease at this price nets a year on its capital
     // (after on-chain costs and the service fee) — whether a sale comes at
-    // all is the eligibility check's question, not this one's. Written below,
-    // once the price is final (a base-only split is a price of its own).
-    const perSaleAt = reasons.push("") - 1;
-    if (offer && baseDiffers && baseHeld && marketBase !== null && follow?.at != null) {
-      const at = new Date(follow.at).toISOString().slice(11, 16);
-      reasons.push(
-        follow.why === "gap"
-          ? `comparable offers charge ${marketBase} sat base (it has ${offer.baseFeeSats}) — its base follows at ${at} UTC, 6 h after its last base change`
-          : follow.why === "resettling"
-            ? `comparable offers charge ${marketBase} sat base (it has ${offer.baseFeeSats}) — its base follows at ${at} UTC, once that has held for 12 h: it changed within the last day`
-            : `comparable offers charge ${marketBase} sat base (it has ${offer.baseFeeSats}) — its base follows at ${at} UTC, once that has held for 1.5 h`,
-      );
-    }
-    if (offer && baseRefusedSat !== null && marketBase !== null) {
-      reasons.push(
-        `keeps its base of ${offer.baseFeeSats} sat: with the market's ${marketBase} sat its smallest order (${minSize} sat) would pay ${baseRefusedSat} sat — less than opening and closing its channel costs today (${acceptFloorSat} sat)`,
-      );
-    }
+    // all is the eligibility check's question, not this one's.
+    reasons.push(
+      beatsRouting
+        ? `per sale, a lease at this price nets ~${recommended.leaseApy}%/yr (after on-chain costs and the service fee) — above your routing benchmark of ${(adjustedRouting / 10000).toFixed(2)}%/yr`
+        : `per sale, a lease at this price nets ~${recommended.leaseApy}%/yr (after on-chain costs and the service fee) — below your routing benchmark: routing this capital may earn more`,
+    );
     if (!hasRoutingData && flow !== null) warnings.push("no routing history yet — using a default routing benchmark; treat the %/yr comparison loosely");
     warnings.push("on-chain open/close cost is estimated; high mempool fees can erase lease profit");
 
@@ -1167,7 +1135,11 @@ export async function getMagmaRecommendations(
     let mode: "create" | "update" | "hold" = offer ? "update" : "create";
     let shouldReprice = false;
     let repriceDirection: "up" | "down" | "none" = "none";
-    const repriceThreshold = Math.max(cfg.minRepriceDeltaPpm, recommended.effectiveFeePpm * cfg.relativeRepriceThreshold);
+    const move = moveTo(recommended);
+    const repriceThreshold =
+      recommended.share === null || recommended.atFloor
+        ? coarseThreshold(recommended)
+        : recommended.effectiveFeePpm * (current && current.effectiveFeePpm > recommended.effectiveFeePpm ? DEARER_TOLERANCE : CHEAPER_TOLERANCE);
 
     if (offer && offer.status !== "ENABLED") {
       state = "inactive";
@@ -1189,46 +1161,47 @@ export async function getMagmaRecommendations(
       state = "market_unknown";
       mode = offer ? "hold" : "create";
     } else if (floorEff > ladder.high) {
-      // The price that pays for the lease is above what three in four buyers
-      // paid for leases like it — judged on completed sales wherever there
-      // are any, as the price itself is (OFFER-1: it was judged on the listed
-      // asks alone, and a dozen cheap listings that never sell froze the
-      // price of an offer that sold 10 % under what buyers pay). The listed
-      // asks decide only without sale history.
-      // (Not "won't fill": Amboss picks sellers by score and depth, not price.)
+      // The price that pays for the lease is above what three in four leases
+      // like it sold for — judged on completed sales wherever there are any,
+      // as the price itself is (OFFER-1: it was judged on the listed asks
+      // alone, and a dozen cheap listings that never sell froze the price of
+      // an offer that sold 10 % under what buyers pay). The listed asks decide
+      // only without sale history.
       state = "do_not_list_uncompetitive";
       reasons.push(
         clearing
-          ? `the price that pays for this lease (${floorEff} ppm effective) is above what buyers paid for comparable leases (${clearing.p75Ppm} ppm for three in four) — not listed automatically`
+          ? `the price that pays for this lease (${floorEff} ppm effective) is above what comparable leases sold for (${clearing.p75Ppm} ppm or less for three in four) — not listed automatically`
           : `the price that pays for this lease (${floorEff} ppm effective) is above what comparable offers ask — not listed automatically`,
       );
       // A listed offer stays the operator's to keep; its price follows the
       // floor down as any price follows its target (never up from here: under
       // the floor it is raised above).
-      if (current && recommended.effectiveFeePpm - current.effectiveFeePpm < -repriceThreshold) {
+      if (current && move === "down") {
         shouldReprice = true;
         repriceDirection = "down";
         reasons.push(`its price (${current.effectiveFeePpm} ppm effective) is well above the floor it needs now — lowered to ${recommended.effectiveFeePpm}`);
       }
-    } else if (!beatsRouting && cfg.sellPricingMode !== "premium") {
+    } else if (!beatsRouting && pricingMode !== "premium") {
       state = "do_not_list_unprofitable";
       reasons.push("even the recommended price barely beats routing — better to keep this capital routing");
     } else if (current) {
-      const delta = recommended.effectiveFeePpm - current.effectiveFeePpm;
-      if (delta > repriceThreshold) {
+      if (move === "up") {
         state = "underpriced";
         shouldReprice = true;
         repriceDirection = "up";
-        reasons.push(`underpriced — you could charge ${Math.round((delta / Math.max(current.effectiveFeePpm, 1)) * 100)}% more`);
-      } else if (delta < -repriceThreshold) {
+        reasons.push(
+          stepped === "up"
+            ? `a step up: ${search?.moved?.why} — from ${current.effectiveFeePpm} to ${recommended.effectiveFeePpm} ppm effective`
+            : `cheaper than it should be — ${current.effectiveFeePpm} ppm effective, raised to ${recommended.effectiveFeePpm}`,
+        );
+      } else if (move === "down") {
         state = "overpriced";
         shouldReprice = true;
         repriceDirection = "down";
-        // Above what buyers paid for leases like this — repriced toward it
-        // with auto-pricing on. Not "lower to fill faster": below Amboss's
-        // score/depth gate a lower price doesn't bring orders (D19).
         reasons.push(
-          `priced above what buyers paid for comparable leases (${current.effectiveFeePpm} ppm effective vs a recommended ${recommended.effectiveFeePpm})`,
+          stepped === "down"
+            ? `a step down: ${search?.moved?.why} — from ${current.effectiveFeePpm} to ${recommended.effectiveFeePpm} ppm effective`
+            : `dearer than it should be — ${current.effectiveFeePpm} ppm effective, lowered to ${recommended.effectiveFeePpm}`,
         );
       } else if (offer && offer.availableSats < offer.minSizeSats) {
         // Sold out: less than its smallest order is left. (It used to be
@@ -1248,30 +1221,6 @@ export async function getMagmaRecommendations(
       state = "well_priced";
     }
 
-    // A base that goes to the market's is a reprice of its own. At a price the
-    // threshold above leaves alone (well priced, or a depleted offer not to be
-    // raised), the base used to stay whatever it was — the 0 that 0.8.0's
-    // writes left. Now that price is kept and split anew: the market's base,
-    // the rate making up the rest — the price doesn't move (never cheapened,
-    // never raised under a base change). An unlistable offer isn't repriced.
-    let baseOnly = false;
-    if (!feeEstimateMissing && !shouldReprice && offer?.status === "ENABLED" && current && (state === "well_priced" || state === "exhausted")) {
-      const resplit = pricePointFrom(current.effectiveFeePpm, repSize, baseFee, minBlock);
-      // A move within the tolerance isn't one: a market base too big for the
-      // price is cut to fit (pricePointFrom), and the next run's cut differs
-      // from this one's by a rounding remainder — never rewritten for that.
-      if (preferredBaseFeeSats(current.baseFeeSat, resplit.baseFeeSat) !== current.baseFeeSat) {
-        recommended = resplit;
-        recEcon = economics(repSize, minBlock, recommended.effectiveFeePpm);
-        beatsRouting = recEcon.leasePpmPerYear >= recommendedMinLeasePpmPerYear;
-        shouldReprice = true;
-        baseOnly = true;
-        mode = "update";
-        reasons.push(
-          `base fee to ${recommended.baseFeeSat} sat (it has ${current.baseFeeSat}) — what comparable offers charge, as far as it fits the price; the rate makes up the rest, so the price at the representative size (${repSize} sat, √(min·max)) stays`,
-        );
-      }
-    }
     // No fee estimate: what a channel costs today isn't known, so no price is
     // moved — the one it has was right at the last known rate, and the cost
     // above is that rate's (OFFER-13).
@@ -1283,10 +1232,6 @@ export async function getMagmaRecommendations(
         `LND gives no on-chain fee estimate right now — the price stays until it is back (a channel is costed at the last known ${lastKnownFeePerVbyte} sat/vB)`,
       );
     }
-    reasons[perSaleAt] = beatsRouting
-      ? `per sale, a lease at this price nets ~${recommended.leaseApy}%/yr (after on-chain costs and the service fee) — above your routing benchmark of ${(adjustedRouting / 10000).toFixed(2)}%/yr`
-      : `per sale, a lease at this price nets ~${recommended.leaseApy}%/yr (after on-chain costs and the service fee) — below your routing benchmark: routing this capital may earn more`;
-
     return {
       offerId: offer?.id ?? null,
       mode,
@@ -1294,13 +1239,12 @@ export async function getMagmaRecommendations(
       shouldReprice,
       repriceDirection,
       repriceThresholdPpm: Math.round(repriceThreshold),
-      ...(baseOnly ? { baseOnly } : {}),
-      ...(offer ? { baseFeeMarketSat: marketBase, baseFeeDiffers: baseDiffers } : {}),
-      ...(offer && baseHeld && follow?.at != null ? { baseFeeFollowsAt: new Date(follow.at).toISOString() } : {}),
-      ...(offer && baseRefusedSat !== null ? { baseFeeKept: true } : {}),
+      marketShare: recommended.share === null ? null : Math.round(recommended.share * 1000) / 1000,
+      ...(search ? { search } : {}),
+      ...(seen ? { seen } : {}),
       current,
       recommended: {
-        ...recommended,
+        ...point(recommended),
         minBlockLength: minBlock,
         sizeSat: repSize,
         feeRateCapPpm: caps?.feeRateCapPpm ?? null,
@@ -1332,18 +1276,18 @@ export async function getMagmaRecommendations(
     };
   };
 
-  // Report and price card must describe the SAME band, or the page contradicts
-  // itself: the banner would quote one clearing price and the card another.
-  const primary = myOffers[0];
-  const bandMin = primary?.minSizeSats ?? sellWindow.min;
-  const bandMax = primary?.maxSizeSats ?? sellWindow.max;
-  const reportClearing = clearingOrAll({ minSizeSat: bandMin, maxSizeSat: bandMax, blocks: standardLease });
-
   const recommendations = myOffers.length
     ? myOffers.map((o) => buildSell(o))
     : deployableCapitalSat >= cfg.minSellSizeSat
       ? [buildSell(null)]
       : [];
+
+  // Report and price card must describe the SAME size, or the page contradicts
+  // itself: the banner would quote one price for the market and the card another.
+  const bandMin = myOffers[0]?.minSizeSats ?? sellWindow.min;
+  const bandMax = myOffers[0]?.maxSizeSats ?? sellWindow.max;
+  const pageSize = recommendations[0]?.recommended.sizeSat ?? Math.round(Math.sqrt(Math.max(bandMin, 1) * Math.max(bandMax, bandMin)));
+  const reportClearing = standardMarket ? clearingAt(standardMarket, pageSize) : null;
 
   // ── Sell summary ──
   const recommendedSellSizeSat =
@@ -1360,14 +1304,15 @@ export async function getMagmaRecommendations(
     const refSize = recommendedSellSizeSat ?? cfg.minSellSizeSat;
     const floorEff = profitFloorEffectivePpm(refSize, cfg.defaultMinBlockLength);
     const seg = segmentFor(refSize, refSize, refSize, cfg.defaultMinBlockLength);
-    // The market: what buyers paid (the band the price card shows), else a
-    // trusted sample of listed offers, else unknown — the same rule as each
-    // offer's own verdict (buildSell; review 2026-11-10, OFFER-1: judged on
-    // the listed asks alone, an empty book or a dozen cheap listings read as
-    // "the market is cheaper than your profitable price" while the same
-    // report said what leases clear at, and nothing was listed).
-    const marketNow = reportClearing
-      ? { median: reportClearing.medianPpm, p75: reportClearing.p75Ppm }
+    // The market: what leases of that size sold for, else a trusted sample of
+    // listed offers, else unknown — the same rule as each offer's own verdict
+    // (buildSell; review 2026-11-10, OFFER-1: judged on the listed asks alone,
+    // an empty book or a dozen cheap listings read as "the market is cheaper
+    // than your profitable price" while the same report said what leases
+    // clear at, and nothing was listed).
+    const sold = standardMarket ? clearingAt(standardMarket, refSize) : null;
+    const marketNow = sold
+      ? { median: sold.medianPpm, p75: sold.p75Ppm }
       : seg.trusted
         ? { median: seg.median, p75: seg.p75 }
         : null;
@@ -1391,8 +1336,7 @@ export async function getMagmaRecommendations(
       const recLease = recommendations[0]?.recommended.minBlockLength ?? standardLease;
       // Per sale only: one lease at this price beats routing the capital.
       // Whether orders come is the eligibility check's answer (shown above it
-      // on Market → Sell) — this line never says "list" by itself. The lease
-      // is named: a 90-day one costs about three times a 30-day one.
+      // on Market → Sell) — this line never says "list" by itself.
       sellReasons.push(`per sale, a ${leaseDays(recLease)}-day lease at around ${recEff} ppm effective beats routing this capital`);
     }
   }
@@ -1541,7 +1485,7 @@ export async function getMagmaRecommendations(
 
   // The median real order: a fact about the market, shown as one — not a
   // target that would make a small seller's offer fill.
-  const medianOrderSat = demandFit(0, Number.MAX_SAFE_INTEGER)?.medianOrderSat ?? null;
+  const medianOrderSat = medianOrderSize();
 
   // ── Size window ───────────────────────────────────────────────────────────
   // The floor is economic, not arbitrary. Below this size the lease fee at the
@@ -1575,7 +1519,7 @@ export async function getMagmaRecommendations(
   if (reportClearing && marketActivity()) {
     const act = marketActivity()!;
     sellReasons.push(
-      `the market is trading ${act.perDay} orders a day; leases ${reportClearing.allSizes ? "of every size" : "in your band"} clear around ${reportClearing.medianPpm} ppm for ${leaseDays(standardLease)} days`,
+      `the market is trading ${act.perDay} orders a day; a ${sizeLabel(pageSize)} lease of ${leaseDays(standardLease)} days sells for about ${reportClearing.medianPpm} ppm`,
     );
   }
 
@@ -1597,7 +1541,6 @@ export async function getMagmaRecommendations(
       adjustedRoutingPpmPerYear: adjustedRouting,
       recommendedMinLeasePpmPerYear,
       pricingMode: cfg.sellPricingMode,
-      adaptiveLevel: cfg.adaptiveLevel,
       standardLeaseBlocks: standardLease,
       medianOrderSat,
       recommendedMinSizeSat,

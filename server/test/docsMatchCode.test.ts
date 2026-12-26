@@ -44,8 +44,21 @@ import {
   AMBOSS_OPEN_WINDOW_MS,
 } from "../src/services/magmaDesk.js";
 import { ANSWERS_KEPT } from "../src/services/magmaJournal.js";
+import { AMBOSS_FEE_TIERS, MIN_CLEARING_SAMPLE } from "../src/services/magmaHistory.js";
+import {
+  CHEAPER_TOLERANCE,
+  DEARER_TOLERANCE,
+  JUST_UNDER_MARKET,
+  LINE_SAMPLE,
+  modeLevels,
+  SEARCH_DOWN_GAP_MS,
+  SEARCH_FLOOR,
+  SEARCH_PURCHASES,
+  SEARCH_STEP,
+} from "../src/services/magmaPricing.js";
 import { MAGMA_LEASE_MARGIN_BLOCKS } from "../src/services/leaseCaps.js";
-import { SOLD_CHANNEL_KEEP_PPM_YEAR, URGENT_OPEN_CONF_TARGET } from "../src/services/autopilot.js";
+import { MODE_LABEL } from "../src/services/sellDiagnostics.js";
+import { feeSellableGapMs, SOLD_CHANNEL_KEEP_PPM_YEAR, URGENT_OPEN_CONF_TARGET } from "../src/services/autopilot.js";
 import { OPEN_TX_VBYTES } from "../src/services/nodeEconomics.js";
 import { autopilotWith } from "./helpers/autopilot.js";
 import { quiet } from "./helpers/lifecycle.js";
@@ -67,6 +80,33 @@ test("the strategy doc's fee-engine numbers are the ones the autopilot runs the 
   }
   // The two the review found wrong.
   assert.deepEqual([effective.stepPpm, effective.maxChangesPerRun], [DEFAULT_POLICY.step, DEFAULT_CONFIG.maxChangesPerRun]);
+});
+
+test("the strategy doc says what an offer asks with the numbers of the code, and so do the pricing modes on the page", () => {
+  const prose = strategy.replace(/\s+/g, " ");
+  const pct = (x: number) => `${Math.round(x * 1000) / 10} %`;
+  assert.ok(prose.includes("*Where it starts:* `balanced` " + pct(1 - JUST_UNDER_MARKET) + " under the market"));
+  assert.match(prose, new RegExp(`at least ${pct(1 - modeLevels({ low: 1, high: 1 }).fast)} under`));
+  assert.match(prose, new RegExp(`\\*\\*a step of ${pct(SEARCH_STEP)} at a time\\*\\*`));
+  assert.match(prose, new RegExp(`\\*\\*down\\*\\* after ${SEARCH_PURCHASES} purchases it could have served at the price it has went to other sellers`));
+  assert.match(prose, new RegExp(`\\*\\*Never\\*\\* under ${pct(SEARCH_FLOOR)} of the market's price, nor under the profit floor`));
+  assert.match(prose, new RegExp(`more than ${feeSellableGapMs(DEFAULT_CONFIG.intervalMinutes) / 3_600_000} h without a look, or three runs where they are further apart than 2 h, are left out`));
+  assert.equal(feeSellableGapMs(240), 3 * 4 * 3_600_000);
+  assert.match(prose, new RegExp(`and ${SEARCH_DOWN_GAP_MS / 3_600_000} h after the last step down at the earliest`));
+  assert.match(prose, new RegExp(`once it is ${pct(DEARER_TOLERANCE)} dearer or ${pct(CHEAPER_TOLERANCE)} cheaper`));
+  assert.match(prose, new RegExp(`With fewer than ${LINE_SAMPLE} sales in 30 days .*; ${MIN_CLEARING_SAMPLE} to ${LINE_SAMPLE - 1} sales in a year`));
+  const tiers = AMBOSS_FEE_TIERS.map((t) => t.ppm.toLocaleString("en-US"));
+  assert.match(prose, new RegExp(`\\(${tiers[0]} ppm up to 1M, ${tiers[1]} to 5M, ${tiers[2]} to 50M, ${tiers[3]} above;`));
+  // The page (web/src/magmaView.ts PRICING_MODES).
+  const page = read("web/src/magmaView.ts");
+  assert.equal(JUST_UNDER_MARKET, 0.98);
+  assert.match(page, /starts 2% under the market's price and learns at which one your coins earn the most: a step \(5%\) down once 5 purchases it could have served went elsewhere, one every 3 days at most/);
+  assert.equal(SEARCH_DOWN_GAP_MS, 3 * 86_400_000);
+  assert.match(page, /never under 60% of the market's price, or your profit floor/);
+  assert.match(page, new RegExp(`LOWEST_TRIED = ${SEARCH_PURCHASES};`));
+  for (const [mode, label] of Object.entries(MODE_LABEL)) assert.match(page, new RegExp(`id: "${mode}",\\s+label: "${label}"`), "the diagnostics name a mode as the page does");
+  assert.match(read("web/src/components/MarketSell.tsx"), /"60% of the market's price, or your profit floor where that is higher: the autopilot never asks less"/);
+  assert.deepEqual([SEARCH_STEP, SEARCH_FLOOR, SEARCH_PURCHASES], [0.05, 0.6, 5]);
 });
 
 test("the strategy doc's config model names every setting there is — those the presets write included", () => {

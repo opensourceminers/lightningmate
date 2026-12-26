@@ -343,7 +343,6 @@ const REPORT = {
     onchainOpenCostSat: 1750,
     projectedMonthlySat: 0,
     pricingMode: "balanced",
-    adaptiveLevel: 0.5,
     pendingSellerOrders: 0,
     pendingSellerOpens: 0,
     recommendations: [
@@ -364,7 +363,29 @@ const REPORT = {
     ],
   },
 };
-const priceButtons = (c: El) => all(c).filter((n) => n.nodeName === "BUTTON" && /^(Low|Median|High|Profit floor)$/.test(n.textContent.trim()));
+/** The same for an offer of this node, with a sale history: 3,000 ppm + 568 sat. */
+const PRICED = (searched?: { search: unknown; seen: unknown }) => ({
+  ...REPORT,
+  sell: {
+    ...REPORT.sell,
+    recommendations: [
+      {
+        ...REPORT.sell.recommendations[0],
+        offerId: OFFER.id,
+        mode: "hold",
+        state: "well_priced",
+        repriceThresholdPpm: 120,
+        marketShare: searched ? 0.88 : 0.98,
+        ...searched,
+        current: { feeRatePpm: 2640, baseFeeSat: 500, effectiveFeePpm: 2994 },
+        recommended: { ...REPORT.sell.recommendations[0]!.recommended, effectiveFeePpm: 2994 },
+        market: { median: 9999, p10: 9000, p25: 9500, p75: 10_500, myRank: null, segmentCount: 10, sizeBand: "1M–2M" },
+        clearing: { count: 250, windowDays: 30, ordersPerMonth: 250, p25Ppm: 3245, medianPpm: 3402, p75Ppm: 3524, medianApr: 0.0414, medianSizeSat: 3_000_000, blocks: 4320, ratePpm: 3000, baseSat: 568, basis: "lease" },
+      },
+    ],
+  },
+});
+const priceButtons = (c: El) => all(c).filter((n) => n.nodeName === "BUTTON" && /^(Lowest|Low|Market|Premium)$/.test(n.textContent.trim()));
 
 for (const [what, setup] of [
   ["the offers could not be read", () => {
@@ -396,7 +417,7 @@ test("a price button pressed while the offers are unread fills no form — and w
   a.magmaRecommendations = async () => REPORT;
   const { c, root } = await mount();
   // (Disabled; pressed anyway — a click that comes in before the render.)
-  propsOf(priceButtons(c).find((b) => b.textContent.trim() === "Median")!).onClick({ stopPropagation() {} });
+  propsOf(priceButtons(c).find((b) => b.textContent.trim() === "Market")!).onClick({ stopPropagation() {} });
   await settle();
   assert.doesNotMatch(c.textContent, /New offer/);
   a.ambossMyOffers = read([OFFER]);
@@ -405,6 +426,28 @@ test("a price button pressed while the offers are unread fills no form — and w
   assert.doesNotMatch(c.textContent, /New offer|another offer —/, "before: the price it was pressed with opened a second offer's form");
   assert.ok(button(c, "+ Create another offer"), "the form stays closed");
   root.unmount();
+});
+
+test("the price section says what leases sell for, what the autopilot asks of that, its last step and what came since — from the sales, not the listed offers", async () => {
+  mockCommon();
+  a.autopilotGet = async () => ({ config: { sellEnabled: true, sellAutoReprice: true, sellMaxChannelSats: 10_000_000, sellMaxDeploySats: 50_000_000 }, canWrite: true });
+  a.ambossMyOffers = read([{ ...OFFER, feeRatePpm: 2640, baseFeeSats: 500 }]);
+  const why = "none of 7 purchases it could have served at 93% of the market's price came to it";
+  a.magmaRecommendations = async () => PRICED({ search: { level: 0.88, moved: { at: "2026-12-29T10:00:00.000Z", dir: "down", why } }, seen: { purchases: 3, came: 1, lowest: null } });
+  const on = await mount();
+  assert.match(on.c.textContent, /30-day leases sell for 3,000 ppm \+ 568 sat, whatever their size \(250 sales in 30 days\)/);
+  assert.match(on.c.textContent, new RegExp(`The autopilot asks 88% of the market's price\\. Last step down on .*: ${why}\\. Since then 1 of 3 purchases it could have served came to it\\.`));
+  assert.match(on.c.textContent, /sold for 3402/);
+  assert.doesNotMatch(on.c.textContent, /9999|listed (at|median)|buyers paid/i);
+  on.root.unmount();
+
+  // An offer you price yourself: the market's price, and nothing of the autopilot's.
+  a.autopilotGet = async () => ({ config: { sellEnabled: true, sellAutoReprice: false, sellMaxChannelSats: 10_000_000, sellMaxDeploySats: 50_000_000 }, canWrite: true });
+  a.magmaRecommendations = async () => PRICED();
+  const off = await mount();
+  assert.match(off.c.textContent, /30-day leases sell for 3,000 ppm \+ 568 sat/);
+  assert.doesNotMatch(off.c.textContent, /The autopilot asks/);
+  off.root.unmount();
 });
 
 // ── review of P2, C13 and C17: write mode not known, and the row buttons ─────

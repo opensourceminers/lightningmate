@@ -276,7 +276,7 @@ function lsps1(t: AfterHook, dir: string, node: FakeLnd) {
     node.lnd,
     new SettingsStore(dir),
     () => ({ maxChannelSats: 10_000_000, reserveSats: 50_000, maxDeploySats: 50_000_000 }),
-    () => ({ sellPricingMode: "balanced", adaptiveLevel: 0.5 }),
+    () => ({ sellPricingMode: "balanced" }),
     () => "",
     earnings,
     fees,

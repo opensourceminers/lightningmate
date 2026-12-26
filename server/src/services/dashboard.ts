@@ -37,15 +37,15 @@ export interface ActivityItem {
  * constant. The Overview showed "market lease ≈ 26k ppm/yr" for every node
  * (stale: buyers paid ~50k at the time) as what its capital "could earn
  * leased out instead" — for nodes that, like most small ones, don't sell at
- * all. Now: for a node whose comparable offers do sell, the median rate
- * buyers actually paid for leases of its size (gross — a seller nets less:
- * Amboss's fee is on top, the on-chain costs and the 1% service fee come
- * off); for any other node, plainly that selling isn't realistic for it yet.
+ * all. Now: for a node whose comparable offers do sell, what leases sell for a
+ * year — as their seller gets it, Amboss's own fee not in it (the on-chain
+ * costs and the 1% service fee still come off); for any other node, plainly
+ * that selling isn't realistic for it yet.
  */
 export interface LeaseBenchmark {
   status: "eligible" | "not_realistic" | "no_data" | "unknown";
-  /** Median annual rate buyers paid for comparable leases (gross), in %. */
-  grossAprPct: number | null;
+  /** What a lease sells for a year, in % (before on-chain costs and the service fee). */
+  aprPct: number | null;
   sales: number | null;
   windowDays: number | null;
   text: string;
@@ -203,7 +203,7 @@ export function buildDashboard(
     /** LSP mode is on (and can run: write access). */
     lspModeOn?: boolean;
     idleChannels?: DashboardData["idleChannels"];
-  } = { ownCapitalSats: totalCapacitySats, rebalanceFeesSats: 0, leaseBenchmark: { status: "unknown", grossAprPct: null, sales: null, windowDays: null, text: "" }, magmaRefusals: [] },
+  } = { ownCapitalSats: totalCapacitySats, rebalanceFeesSats: 0, leaseBenchmark: { status: "unknown", aprPct: null, sales: null, windowDays: null, text: "" }, magmaRefusals: [] },
 ): DashboardData {
   const activity: ActivityItem[] = [];
   // A rebalance is a payment to this node's own invoice: before, the feed

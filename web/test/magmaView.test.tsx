@@ -17,7 +17,6 @@ import {
   PRICING_MODES,
   SELLER_SCORE_COPY,
   STANDARD_LEASE_BLOCKS,
-  baseFeeFollow,
   buyConfirmMessage,
   disableSellingMessage,
   enableSellingMessage,
@@ -27,6 +26,8 @@ import {
   keepDisabledAction,
   offersSwitchOnLists,
   leaseBenchmarkLine,
+  marketPriceLine,
+  priceSearchLine,
   leaseWarning,
   localLabel,
   offerDraftDefaults,
@@ -182,9 +183,9 @@ test("a4: the buy confirmation states lease, the seller's fee promise and Amboss
 });
 
 test("D12: the Overview's lease benchmark is live or says selling isn't realistic — never the old constant", () => {
-  assert.equal(leaseBenchmarkLine({ status: "eligible", grossAprPct: 4.97, sales: 51, windowDays: 30, text: "" }), "Magma lease ≈ 4.97%/yr (gross, buyer-paid)");
-  assert.match(leaseBenchmarkLine({ status: "not_realistic", grossAprPct: null, sales: null, windowDays: null, text: "" }) ?? "", /not realistic for this node yet/);
-  assert.equal(leaseBenchmarkLine({ status: "unknown", grossAprPct: null, sales: null, windowDays: null, text: "" }), null);
+  assert.equal(leaseBenchmarkLine({ status: "eligible", aprPct: 4.97, sales: 51, windowDays: 30, text: "" }), "Magma lease ≈ 4.97%/yr (before on-chain costs)");
+  assert.match(leaseBenchmarkLine({ status: "not_realistic", aprPct: null, sales: null, windowDays: null, text: "" }) ?? "", /not realistic for this node yet/);
+  assert.equal(leaseBenchmarkLine({ status: "unknown", aprPct: null, sales: null, windowDays: null, text: "" }), null);
   assert.equal(leaseBenchmarkLine(undefined), null);
 });
 
@@ -205,17 +206,39 @@ test("a5: routing yield is on the node's own capital in open channels, gross and
   assert.deepEqual(routingYield([], 100, 0, 30), { ownCapitalSats: 0, grossPctYear: null, netPctYear: null });
 });
 
-test("m3-sellpath:misleading-ui: the pricing modes say what they do — Low doesn't undercut; Auto steps up after sales and follows the market down, so it never claims 'never lowers'", () => {
-  const text = PRICING_MODES.map((m) => `${m.label}: ${m.desc}`).join("\n");
-  assert.doesNotMatch(text, /undercut|lowers when/i);
-  const auto = PRICING_MODES.find((m) => m.id === "auto")!.desc;
-  // Auto reprices an offer above what buyers paid DOWN (review P1b, probe D):
-  // "it never lowers the price on its own" was false.
-  assert.doesNotMatch(auto, /never lowers/);
-  assert.match(auto, /between the 25th and 75th percentile of what buyers actually paid/);
-  assert.match(auto, /steps up after each sale/);
-  assert.match(auto, /when buyers pay less, your price comes down with it/);
-  assert.match(PRICING_MODES.find((m) => m.id === "fast")!.desc, /25th percentile/);
+test("the pricing modes say what they do: where each starts, and that it learns the price from what comes and what goes elsewhere — with the lowest it may reach", () => {
+  assert.deepEqual(PRICING_MODES.map((m) => [m.id, m.label]), [["auto", "Auto"], ["fast", "Low"], ["balanced", "Market"], ["premium", "Premium"]]);
+  const desc = (id: string) => PRICING_MODES.find((m) => m.id === id)!.desc;
+  assert.match(desc("balanced"), /starts 2% under the market's price and learns at which one your coins earn the most: a step \(5%\) down once 5 purchases .* went elsewhere, one every 3 days at most, and back up when orders come and a higher price promises more/);
+  assert.match(desc("balanced"), /never under 60% of the market's price, or your profit floor/);
+  assert.match(desc("fast"), /at least 5% under the market's price/);
+  assert.match(desc("auto"), /above it too/);
+  assert.match(desc("premium"), /stays there/);
+  assert.doesNotMatch(PRICING_MODES.map((m) => m.desc).join(" "), /percentile|undercut|never lowers|buyers actually paid/);
+});
+
+test("Market → Sell names the market's price as a rate and a base fee, and what the autopilot asks of it — with the last step, why, and what came of it since, for an offer it prices", () => {
+  assert.equal(marketPriceLine({ ratePpm: 3000, baseSat: 568, count: 250, windowDays: 30 }, 30), "30-day leases sell for 3,000 ppm + 568 sat, whatever their size (250 sales in 30 days)");
+  assert.equal(marketPriceLine({ ratePpm: 2400, baseSat: 0, count: 14, windowDays: 365 }, 180), "180-day leases sell for 2,400 ppm, whatever their size (14 sales in 365 days)");
+  const why = "none of 7 purchases it could have served at 93% of the market's price came to it";
+  const stepped = { marketShare: 0.88, search: { level: 0.88, moved: { at: "2026-12-29T10:00:00.000Z", dir: "down" as const, why } } };
+  const line = `The autopilot asks 88% of the market's price. Last step down on 29 Dec: ${why}.`;
+  const saw = (purchases: number, came: number, lowest: "profit_floor" | "search_floor" | "earns_no_more" | null = null) => priceSearchLine({ ...stepped, seen: { purchases, came, lowest } }, true, () => "29 Dec");
+  assert.equal(saw(0, 0), line);
+  assert.equal(saw(1, 0), `${line} Since then none of 1 purchase it could have served came to it.`);
+  assert.equal(saw(9, 2), `${line} Since then 2 of 9 purchases it could have served came to it.`);
+  assert.equal(priceSearchLine({ marketShare: 0.98 }, true), "The autopilot asks 98% of the market's price.");
+  assert.equal(
+    priceSearchLine({ marketShare: 0.98, search: { level: 0.98 }, seen: { purchases: 3, came: 0, lowest: null } }, true),
+    "The autopilot asks 98% of the market's price. So far none of 3 purchases it could have served came to it.",
+  );
+  // Where it goes no lower, and nothing comes, it says why — once enough went elsewhere to ask.
+  assert.match(saw(5, 0, "search_floor")!, /came to it\. It goes no lower: a lower price might still sell, or something else keeps buyers away\.$/);
+  assert.match(saw(5, 0, "earns_no_more")!, /came to it\. It goes no lower: from all it has seen, a lower price isn't expected to earn you more\.$/);
+  assert.match(saw(5, 0, "profit_floor")!, /came to it\. It goes no lower: a step more would be under your profit floor\.$/);
+  for (const enough of [saw(4, 0, "search_floor"), saw(9, 1, "search_floor"), saw(9, 0)]) assert.doesNotMatch(enough!, /no lower/);
+  assert.equal(priceSearchLine(stepped, false), null, "a price that isn't the autopilot's");
+  assert.equal(priceSearchLine({ marketShare: null }, true), null, "no sale history");
 });
 
 test("a6: refused orders reach the Overview digest", () => {
@@ -462,23 +485,3 @@ test("Market → Sell's verdict line is per sale — and where offers like this 
   assert.deepEqual([slow.label, slow.good], ["Priced to beat routing", true]);
   assert.doesNotMatch(slow.line, /list around/);
 });
-
-test("Market → Sell says when the autopilot moves the offer's base fee to the market's — only for an offer it prices (2026-10-25: a pending move waited a day and nothing said so)", () => {
-  type Report = Parameters<typeof baseFeeFollow>[1];
-  const rec = (r: Record<string, unknown>) => ({ sell: { recommendations: [{ offerId: "o1", ...r }] } }) as unknown as Report;
-  const o = { id: "o1", baseFeeSats: 0 };
-  const held = baseFeeFollow(o, rec({ baseFeeDiffers: true, baseFeeMarketSat: 284, baseFeeFollowsAt: "2026-10-25T16:14:00.000Z" }), true, () => "17:14");
-  assert.equal(held?.cell, "→ 284 at 17:14");
-  assert.match(held!.title, /^Comparable offers charge 284 sat base; the autopilot moves this offer's base there at 17:14 — right away when the base is far off/);
-  assert.match(held!.title, /so a channel of the offer's typical size costs the same\.$/);
-  // Due now: at the next run.
-  assert.equal(baseFeeFollow(o, rec({ baseFeeDiffers: true, baseFeeMarketSat: 284 }), true)?.cell, "→ 284 next run");
-  // Not for an offer whose terms are the operator's (or with auto-pricing off).
-  assert.equal(baseFeeFollow(o, rec({ baseFeeDiffers: true, baseFeeMarketSat: 284 }), false), null);
-  // At the market's base, within the tolerance, or no report: nothing.
-  assert.equal(baseFeeFollow(o, rec({ baseFeeDiffers: false, baseFeeMarketSat: 284 }), true), null);
-  assert.equal(baseFeeFollow({ id: "o1", baseFeeSats: 284 }, rec({ baseFeeDiffers: true, baseFeeMarketSat: 284 }), true), null);
-  assert.equal(baseFeeFollow(o, null, true), null);
-  assert.equal(baseFeeFollow({ id: "other", baseFeeSats: 0 }, rec({ baseFeeDiffers: true, baseFeeMarketSat: 284 }), true), null);
-});
-

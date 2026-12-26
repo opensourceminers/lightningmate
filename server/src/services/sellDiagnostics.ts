@@ -6,6 +6,7 @@ import type { Eligibility } from "./magmaEligibility.js";
 import type { OfferFeeCaps } from "./leaseCaps.js";
 import { ORDER_FAILED } from "./amboss.js";
 import { priceFitsLease } from "./magmaHistory.js";
+import type { PricingMode } from "./magmaPricing.js";
 
 /**
  * "Why don't I sell?" — answered automatically (m3-sellpath:diagnosis-checklist,
@@ -89,7 +90,7 @@ export interface DiagnosticsInput {
     sellAutoSize: boolean;
     sellAutoRelist: boolean;
     sellAutoClose: boolean;
-    sellPricingMode: string;
+    sellPricingMode: PricingMode;
   };
   lane: LaneStatus;
   sync: OfferSyncStatus;
@@ -110,6 +111,8 @@ export interface DiagnosticsInput {
 }
 
 const fmt = (n: number): string => Math.round(n).toLocaleString("en-US");
+/** The pricing modes as the page names them (web/src/magmaView.ts PRICING_MODES). */
+export const MODE_LABEL: Record<PricingMode, string> = { auto: "Auto", fast: "Low", balanced: "Market", premium: "Premium" };
 
 function termsOf(o: MyOffer): OfferTermsView {
   return {
@@ -246,7 +249,7 @@ export function buildSellDiagnostics(input: DiagnosticsInput): SellDiagnostics {
     });
   }
   const autos = [
-    c.sellAutoReprice ? `auto-price (${c.sellPricingMode})` : null,
+    c.sellAutoReprice ? `auto-price (${MODE_LABEL[c.sellPricingMode]})` : null,
     c.sellAutoSize ? "auto-size (a lease buyers use, the routing-fee promise, a window that can be funded)" : null,
     c.sellAutoRelist ? "auto-relist" : null,
     c.sellAutoClose ? "auto-close after the lease" : null,

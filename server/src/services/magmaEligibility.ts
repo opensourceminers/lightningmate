@@ -128,8 +128,9 @@ const fmtRate = (n: number): string => (n >= 1 ? n.toFixed(1) : n >= 0.1 ? n.toF
  * The Amboss fee tiers of the live book: each distinct fees.amboss, with the
  * listed totals it spans — highest fee (smallest listings) first. A tier
  * reaches up to the largest total observed in it: Amboss's grid is "up to"
- * a round size (on the live book: 1,500 ppm up to exactly 1M, 1,000 up to 5M,
- * 500 up to 50M — listings of exactly those sizes are in the lower-size tier).
+ * a round size (on the live book of 2026-12-26: 1,500 ppm up to exactly 1M,
+ * 1,000 up to 5M, 750 up to 50M, 500 above — listings of exactly those sizes
+ * are in the lower-size tier).
  * Before, the boundary sat at the geometric middle between one tier's largest
  * total and the next one's smallest (~1.12M on the live book): a 1.1M order
  * was charged — and a 1.1M listing compared — as the 1,500 tier.

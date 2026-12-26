@@ -47,7 +47,7 @@ test("routing yield is on this node's own channel balance, gross and net of reba
   const d = buildDashboard(emptyReport(1_000), { invoices: [], payments: [] } as never, [], { count: 0, totalAmountSats: 0 }, autopilotState, 10_000_000, {
     ownCapitalSats: 2_000_000,
     rebalanceFeesSats: 200,
-    leaseBenchmark: { status: "unknown", grossAprPct: null, sales: null, windowDays: null, text: "" },
+    leaseBenchmark: { status: "unknown", aprPct: null, sales: null, windowDays: null, text: "" },
     magmaRefusals: [],
   });
   // 1,000 sat in 30 days on 2M of own capital: 6,083 ppm/yr (on the 10M
@@ -89,19 +89,20 @@ test("D12: a node whose comparable offers don't sell is told so on the Overview 
   const res = await dashboardKnown(api);
   assert.equal(res.status, 200, JSON.stringify(res.body));
   assert.equal(res.body.leaseBenchmark.status, "not_realistic");
-  assert.equal(res.body.leaseBenchmark.grossAprPct, null);
+  assert.equal(res.body.leaseBenchmark.aprPct, null);
   assert.match(res.body.leaseBenchmark.text, /not realistic for this node yet/);
 });
 
-test("D12: where selling is realistic, the Overview shows what buyers actually paid for comparable leases — live, labelled gross", async (t) => {
+test("D12: where selling is realistic, the Overview shows what leases sell for a year — to their sellers: Amboss's own fee, which the buyer pays on top, is not in it", async (t) => {
   quiet(t);
   const { api, market } = await dashApi(t);
   for (let i = 0; i < 6; i++) market.addOffer({ totalSats: 20_000_000, sellerScore: i, filledOrders: 30 });
-  __setHistoryForTests(Array.from({ length: 20 }, (_, i) => ({ at: Date.now() - i * 86_400_000, sizeSat: 1_500_000, blocks: 4320, apr: 0.0497, leasePpm: 4085, status: "FINISHED" })));
+  // 4,085 ppm to the seller for 30 days (the test history adds Amboss's 1,000 on top: 5,085 paid).
+  __setHistoryForTests(Array.from({ length: 20 }, (_, i) => ({ at: Date.now() - i * 86_400_000, sizeSat: 1_500_000, blocks: 4320, apr: 0, leasePpm: 4085, status: "FINISHED" })));
   const res = await dashboardKnown(api);
   assert.equal(res.body.leaseBenchmark.status, "eligible");
-  assert.equal(res.body.leaseBenchmark.grossAprPct, 4.97);
-  assert.match(res.body.leaseBenchmark.text, /gross, what buyers paid — 20 sales in 30 days/);
+  assert.equal(res.body.leaseBenchmark.aprPct, 4.97);
+  assert.equal(res.body.leaseBenchmark.text, "Magma leases sell for ~4.97%/yr to their sellers, before on-chain costs (20 sales in 30 days)");
 });
 
 /** Amboss's query deadline, shortened for a test (restored after it). */

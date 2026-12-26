@@ -35,7 +35,7 @@
 
 | Piece | Source |
 |---|---|
-| Pricing (the market's rate a year for the lease's length, never below the profit floor: routing opportunity + open and close cost + 500 sat, net of the service fee; a channel whose floor is above the 50,000 ppm price cap is refused, not sold below cost) | `magmaRecommend` profit floor + **fill telemetry** (price to what sells) |
+| Pricing (what a 30-day lease of the order's size sells for on Magma, at the pricing mode's own level — not at your offer's price, which its search moves — times the lease's length in 30 days; never below the profit floor: routing opportunity + open and close cost + 500 sat, net of the service fee; a channel whose floor is above the 50,000 ppm price cap is refused, not sold below cost) | `magmaRecommend` profit floor + Amboss's completed orders (`magmaHistory.marketPrice`) |
 | Capital guards (the effective on-chain reserve, the coins promised to orders not opened yet, the shared deploy cap, the per-channel limit) | the capital ledger and the one on-chain mutex in `capital.ts`, shared with the Magma order lane (`magmaDesk.ts`) and the channel autopilot |
 | Channel opening | `channelOps.connectForOpen` (dial, outside the on-chain mutex) + `channelOps.fundChannel` (the open, inside it) |
 | Earnings/P&L recording | `earningsLog` (new `via: "lsps1"`) |
@@ -63,9 +63,9 @@
    `create_order`/`get_order` answer `-32601` until P2.
 2. **P2 — orders:** `create_order` + HODL invoice + open on payment +
    `get_order` states. Caps + earnings + UI.
-   ✅ **Built 2026-07-03.** Pricing = Magma engine level (market ppm/year from
-   the current sell recommendation, scaled to the requested lease duration),
-   floored by the profit floor (routing benchmark + live on-chain costs + min
+   ✅ **Built 2026-07-03.** Pricing = what the Magma market pays for a 30-day
+   lease of the order's size, scaled to the requested lease duration (until
+   0.10.1: the sell recommendation's rate a year), floored by the profit floor (routing benchmark + live on-chain costs + min
    net profit, net of the service fee); local-floor fallback when Amboss is
    unreachable. Fund safety: an "opening" mark is saved before the open and
    the funding outpoint before settling; settle only after broadcast; every
@@ -128,7 +128,7 @@
 - ~~Service fee~~ **Decided (P2):** same transparent 1% (`LM_SELL_FEE_BPS`),
   disclosed like the Magma fee (fee-note in the card, env-driven, never hidden).
 - ~~Default pricing mode~~ **Decided (P2):** same engine level as Magma (the
-  autopilot's configured mode + adaptive level), duration-scaled, profit-floored.
+  autopilot's configured mode), duration-scaled, profit-floored.
 - Release gating: experimental, off by default — community store only at first? (decide at release time)
 
 ## Reach — how buyers find a LightningMate LSP (P4)
@@ -216,7 +216,8 @@ Wallet compatibility (package P5 of the 2026-10 review):
   LND returns each payment itself near its HTLC's expiry.
 - Pricing never runs in the request path while a price is cached (ZEUS gives
   `create_order` 7 s); the first order after a start waits at most 4 s for
-  the market, then quotes the local profit floor.
+  the market, then quotes from the sales on disk — the local profit floor
+  where there are none.
 - A write macaroon without `peers:read` (see SECURITY.md) can open no
   channel: LND won't list its peers to it, and every open checks its peer's
   connection that way. LSP mode then takes no order (`create_order` answers

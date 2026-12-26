@@ -34,7 +34,6 @@ import { EligibilityCard, HowAmbossPicks, OfferPromiseNote, SellDiagnosticsCard 
 import { InfoTip } from "./InfoTip";
 import {
   STANDARD_LEASE_BLOCKS,
-  baseFeeFollow,
   keepDisabledAction,
   leaseToKeep,
   leaseWarning,
@@ -43,7 +42,9 @@ import {
   offerSizeWarning,
   pendingOrdersBanner,
   priceDraft,
+  marketPriceLine,
   priceHoldNote,
+  priceSearchLine,
   pricedLeaseWarning,
   freeOfferNote,
   sellSummary,
@@ -424,6 +425,7 @@ export function MarketSell() {
   const writeOffTitle = writeOff ? `Not possible here — ${WRITE_MODE_HINT}` : undefined;
 
   const holdNote = r0 ? priceHoldNote(r0, mine, managedPrice) : null;
+  const searchLine = r0 && mine ? priceSearchLine(r0, managedPrice) : null;
   /** A price button with no offer to apply it to would open a new one's form
    *  — not while the offers aren't read, or nothing may be created. */
   const noNewOffer = !mine && (!offersFresh || writeOff);
@@ -534,7 +536,6 @@ export function MarketSell() {
               const oddLease = leaseToKeep(o.minBlockLength, rec?.sell.standardLeaseBlocks ?? STANDARD_LEASE_BLOCKS) !== o.minBlockLength;
               const free = o.feeRatePpm <= 0 && o.baseFeeSats <= 0;
               const keep = keepDisabledAction(o, controls[o.id]);
-              const follow = baseFeeFollow(o, rec, autoPriced(o));
               return (
                 <div key={o.id} className={`offer-card ${active ? "" : "inactive"}`}>
                   <div className="offer-card-head">
@@ -543,14 +544,13 @@ export function MarketSell() {
                       terms: {owner.label}
                     </span>
                   </div>
-                  <div className={`offer-price ${free ? "delta-up" : ""}`} title={free ? "No price: buyers would get a channel for free" : (follow?.title ?? ppmText(o.feeRatePpm))}>
+                  <div className={`offer-price ${free ? "delta-up" : ""}`} title={free ? "No price: buyers would get a channel for free" : ppmText(o.feeRatePpm)}>
                     {o.feeRatePpm.toLocaleString("en-US")} <span className="offer-unit">ppm</span>
                     <span className="offer-base">
                       {" "}
                       + {o.baseFeeSats} <span className="offer-unit">sat</span>
                     </span>
                     {free ? " ⚠" : ""}
-                    {follow ? <span className="base-follow"> {follow.cell}</span> : null}
                   </div>
                   <dl className="node-facts">
                     <dt>Order size</dt>
@@ -660,8 +660,8 @@ export function MarketSell() {
                 )}
               </div>
               <div>
-                <span className="an-card-label">Buyers paid</span>
-                <b>
+                <span className="an-card-label">Market</span>
+                <b title="What leases like this one sold for, at this offer's typical size — what their sellers got, Amboss's own fee not in it">
                   {clearing ? clearing.medianPpm.toLocaleString("en-US") : "—"} {clearing ? <span className="offer-unit">ppm</span> : null}
                 </b>
               </div>
@@ -669,13 +669,18 @@ export function MarketSell() {
             {holdNote ? <p className="sell-note">{holdNote}</p> : null}
             <div className="magma-price-meta muted">
               {clearing
-                ? `buyers paid ${clearing.p25Ppm}–${clearing.p75Ppm} ppm (median ${clearing.medianPpm}) in ${clearing.count} sales of the last ${clearing.windowDays} days`
+                ? marketPriceLine(clearing, leaseDays)
                 : r0.state === "market_unknown"
                   ? "too few sales and too few comparable offers to know the market: the price is held"
                   : `too few sales to price from: priced against comparable listed offers (median ${r0.market.median} ppm)`}
             </div>
+            {searchLine ? <p className="sell-note">{searchLine}</p> : null}
             {(() => {
-              const m = r0.market;
+              // What leases sold for; only without any sales what is listed.
+              const m = clearing
+                ? { p10: clearing.p25Ppm, p25: clearing.p25Ppm, median: clearing.medianPpm, p75: clearing.p75Ppm }
+                : r0.market;
+              const what = clearing ? "sold for" : "listed at";
               const cur = r0.current?.effectiveFeePpm ?? null;
               const recv = r0.recommended.effectiveFeePpm;
               const floor = r0.economics.profitFloorEffectivePpm;
@@ -685,16 +690,16 @@ export function MarketSell() {
               const pos = (v: number) => Math.min(100, Math.max(0, ((v - lo) / span) * 100));
               return (
                 <div className="magma-slider">
-                  <div className="magma-slider-track" title={`market p25–p75: ${m.p25}–${m.p75} ppm · median ${m.median}`}>
+                  <div className="magma-slider-track" title={`half of the leases ${what} ${m.p25}–${m.p75} ppm, the middle one ${m.median}`}>
                     <div className="magma-slider-band" style={{ left: `${pos(m.p25)}%`, width: `${Math.max(1, pos(m.p75) - pos(m.p25))}%` }} />
                     <i className="magma-tick floor" style={{ left: `${pos(floor)}%` }} title={`profit floor ${floor} ppm`} />
-                    <i className="magma-tick median" style={{ left: `${pos(m.median)}%` }} title={`market median ${m.median} ppm`} />
+                    <i className="magma-tick median" style={{ left: `${pos(m.median)}%` }} title={`${what} ${m.median} ppm`} />
                     {cur != null ? <i className="magma-pin cur" style={{ left: `${pos(cur)}%` }} title={`your current ${cur} ppm`} /> : null}
                     <i className="magma-pin rec" style={{ left: `${pos(recv)}%` }} title={`recommended ${recv} ppm`} />
                   </div>
                   <div className="magma-slider-legend">
                     <span className="magma-leg"><i className="magma-dot band" />market</span>
-                    <span className="magma-leg"><i className="magma-dot median" />listed median {m.median}</span>
+                    <span className="magma-leg"><i className="magma-dot median" />{what} {m.median}</span>
                     {cur != null ? <span className="magma-leg"><i className="magma-dot cur" />you {cur}</span> : null}
                     <span className="magma-leg"><i className="magma-dot rec" />rec {recv}</span>
                   </div>
@@ -704,10 +709,10 @@ export function MarketSell() {
             <div className="magma-price-buttons">
               {(
                 [
-                  ["Low", r0.pricing.fast, "the 25th percentile of what buyers paid (not below your profit floor for a typical order)"],
-                  ["Median", r0.pricing.balanced, "the median of what buyers paid"],
-                  ["High", r0.pricing.premium, "the 75th percentile of what buyers paid"],
-                  ["Profit floor", r0.pricing.profitFloor, "the lowest price that still beats routing"],
+                  ["Lowest", r0.pricing.profitFloor, "60% of the market's price, or your profit floor where that is higher: the autopilot never asks less"],
+                  ["Low", r0.pricing.fast, "the low quarter of what leases sold for, at least 5% under the market"],
+                  ["Market", r0.pricing.balanced, "just under the market's price (2%)"],
+                  ["Premium", r0.pricing.premium, "what the dearest quarter of leases sold for"],
                 ] as [string, PricePoint, string][]
               ).map(([label, p, title]) => (
                 <button
@@ -782,7 +787,6 @@ export function MarketSell() {
                     {rec.sell.popularLeaseBlocks !== rec.sell.standardLeaseBlocks ? ` (most leases sold lately: ${rec.sell.popularLeaseBlocks} blocks)` : ""} · ~
                     {rec.sell.onchainOpenCostSat} sat to open on-chain
                     {rec.sell.projectedMonthlySat > 0 ? ` · ≈ ${sats(rec.sell.projectedMonthlySat)} sat/mo from your own sales of the last 30 days` : ""}
-                    {rec.sell.pricingMode === "auto" ? ` · auto level ${Math.round(rec.sell.adaptiveLevel * 100)}%` : ""}
                     {recAt ? ` · as of ${new Date(recAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : ""}
                   </span>
                   {[...rec.sell.reasons.slice(1), ...r0.reasons].map((w, i) => (

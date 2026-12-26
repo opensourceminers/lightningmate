@@ -141,12 +141,12 @@ test("the book counts an offer once, whatever a list repeated — the counts sho
 test("offers of other assets are not part of the book — two Taproot-asset (USDT) offers' 53 fills are no bitcoin sales, in no cell and no fee tier", async (t) => {
   const http = installFetchMock(t);
   const market = new FakeMarket(http, t);
-  // The 350 tier (listings above 50M): four bitcoin offers that never sold …
+  // The 500 tier (listings above 50M): four bitcoin offers that never sold …
   for (let i = 0; i < 4; i++) market.addOffer({ totalSats: 60_000_000 + i * 1_000_000, sellerScore: 10 + i, filledOrders: 0 });
   // … and, as on the live list, two USDT channel offers: no satoshi total,
-  // Amboss fee 350, many fills (39 and 14).
-  market.addOffer({ asset: "TAPROOT_ASSET", ambossFee: 350, filledOrders: 39, monthsListed: 6, sellerScore: 0 });
-  market.addOffer({ asset: "TAPROOT_ASSET", ambossFee: 350, filledOrders: 14, monthsListed: 2, sellerScore: 0 });
+  // Amboss fee 500, many fills (39 and 14).
+  market.addOffer({ asset: "TAPROOT_ASSET", ambossFee: 500, filledOrders: 39, monthsListed: 6, sellerScore: 0 });
+  market.addOffer({ asset: "TAPROOT_ASSET", ambossFee: 500, filledOrders: 14, monthsListed: 2, sellerScore: 0 });
   const [legacy, live] = await Promise.all([getOffers(), getPublicOffers()]);
   assert.equal(live.length, 6, "the reader passes every offer on, with its asset");
   assert.equal(live.filter((o) => o.assetType === "TAPROOT_ASSET").length, 2);
@@ -156,12 +156,12 @@ test("offers of other assets are not part of the book — two Taproot-asset (USD
     { fetchedAt: new Date().toISOString(), offers, inboundSatsPerUsd: null, own: { pubkey: "02" + "aa".repeat(32), sellerScore: 5, confirmedSells: 0 } },
     { listableSat: 60_000_000, maxChannelSat: 10_000_000 },
   );
-  // Before: the widened 350 cell held six offers, two "sold", 53 fills — a
+  // Before: the widened 500 cell held six offers, two "sold", 53 fills — a
   // seller like this one looked 'realistic'.
   assert.equal(e.widened, true);
   assert.deepEqual([e.comparable?.offers, e.comparable?.sold, e.comparable?.fills], [4, 0, 0]);
   assert.equal(e.verdict, "not_realistic");
-  assert.deepEqual(e.feeTiers, [{ ambossFeePpm: 350, upToSats: null }]);
+  assert.deepEqual(e.feeTiers, [{ ambossFeePpm: 500, upToSats: null }]);
   // The rule: a bitcoin offer is BASE_ASSET with a satoshi total; no asset
   // named counts as bitcoin when there is one.
   assert.equal(isBitcoinOffer({ assetType: "TAPROOT_ASSET", totalSizeSats: 2_000_000 }), false, "another asset, even with a sats figure");

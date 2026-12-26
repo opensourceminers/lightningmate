@@ -36,9 +36,8 @@ import { AMBOSS_API } from "./helpers/amboss.js";
 import { makeTempDir } from "./helpers/tmp.js";
 import {
   __setHistoryForTests,
-  clearingFor,
   initMagmaHistory,
-  MIN_CLEARING_SAMPLE,
+  marketPrice,
   refreshMagmaHistory,
 } from "../src/services/magmaHistory.js";
 import {
@@ -53,7 +52,7 @@ import {
 import { HTTP_TIMEOUTS } from "../src/services/http.js";
 
 const DAY = 86_400_000;
-/** A lease sold `daysAgo` at `apr` a year. */
+/** A lease sold `daysAgo` for `apr` a year to its seller. */
 const sale = (daysAgo: number, sizeSat: number, apr: number, blocks = 4320) => ({
   at: Date.now() - daysAgo * DAY,
   sizeSat,
@@ -62,6 +61,8 @@ const sale = (daysAgo: number, sizeSat: number, apr: number, blocks = 4320) => (
   leasePpm: Math.round((apr * blocks * 1e6) / 52_560),
   status: "FINISHED",
 });
+/** What "balanced" asks where leases sell for 5 % a year (4,110 ppm for 30 days): 2 % less. */
+const ASKED = 4028;
 /** This node's offer: 250k–2M per order, 4M listed, 4,110 ppm + 284 sat for 30 days. */
 const OFFER = {
   minSats: 250_000,
@@ -130,26 +131,18 @@ for (const [name, lone] of [
   ["low (0.2 %/yr, 200 days old)", sale(200, 1_000_000, 0.002)],
   ["high (90 %/yr, 200 days old)", sale(200, 300_000, 0.9)],
 ] as const) {
-  test(`OFFER-3: ONE sale in the offer's size band, ${name}, does not set the price — the 40 recent sales of every size do`, async (t) => {
+  test(`OFFER-3: ONE sale in the offer's size band, ${name}, does not set the price — the 40 recent sales do, whatever their size`, async (t) => {
     quiet(t);
     const s = sellerSetup(t, { chainBalance: 20_000_000, config: SELLER_CFG });
     history(t, [...Array.from({ length: 40 }, (_, i) => sale(i % 29, 3_000_000, 0.05)), lone]);
     asks(s, (i) => 3000 + i * 300);
-    const offer = s.magma.addOffer(OFFER);
+    const offer = s.magma.addOffer({ ...OFFER, feeRatePpm: ASKED, baseFeeSats: 0 });
     const { r } = await recOf(s, offer.id);
-    // The band holds one sale — fewer than a clearing price is read from —
-    // so the price is that of the sales of every size, and the report says so.
-    assert.ok(1 < MIN_CLEARING_SAMPLE);
     assert.equal(r.clearing?.count, 40);
-    assert.equal(r.clearing?.allSizes, true);
     assert.equal(r.clearing?.medianPpm, 4110);
-    assert.equal(r.recommended.effectiveFeePpm, 4110);
-    assert.ok(
-      r.warnings.some((w) => /fewer than 12 leases sold in your 0\.25M–2M band in a year — the clearing price comes from the sales of every size/.test(w)),
-      r.warnings.join(" | "),
-    );
+    assert.equal(r.recommended.effectiveFeePpm, ASKED);
     await s.autopilot.runOnce();
-    assert.equal(offer.feeRatePpm, 4110, "the price stays with what buyers paid");
+    assert.equal(offer.feeRatePpm, ASKED, "the price stays with what leases sell for");
     assert.equal(s.magma.count("UpdateOffer"), 0);
   });
 }
@@ -168,7 +161,7 @@ test("OFFER-1: sales clear well above the floor and the listings are far cheaper
   assert.equal(r.shouldReprice, true);
   assert.equal(rep.sell.state, "good_to_sell");
   await s.autopilot.runOnce();
-  assert.equal(offer.feeRatePpm, 3708, "3,708 ppm + 284 sat is the 4,110 ppm buyers paid");
+  assert.deepEqual([offer.feeRatePpm, offer.baseFeeSats], [ASKED, 0], "2 % under the 4,110 ppm leases sold for — those sales, all of one size, show no base fee");
 });
 
 test("OFFER-1: Amboss's public book is empty — the offer is still repriced to the sales", async (t) => {
@@ -181,7 +174,7 @@ test("OFFER-1: Amboss's public book is empty — the offer is still repriced to 
   assert.equal(r.state, "underpriced");
   assert.equal(rep.sell.state, "good_to_sell");
   await s.autopilot.runOnce();
-  assert.equal(offer.feeRatePpm, 3708);
+  assert.deepEqual([offer.feeRatePpm, offer.baseFeeSats], [ASKED, 0]);
 });
 
 test("OFFER-1: no offer yet, cheap listings, sales above the floor — the autopilot lists one at the price buyers paid", async (t) => {
@@ -196,7 +189,7 @@ test("OFFER-1: no offer yet, cheap listings, sales above the floor — the autop
   assert.equal(creates(s).length, 1, s.autopilot.getState().decisions.magma?.text);
   const input = creates(s)[0]!.variables.input as Record<string, number>;
   const eff = input.fee_rate! + (input.base_fee! / Math.sqrt(input.min_size! * input.max_size!)) * 1e6;
-  assert.ok(Math.abs(eff - 4110) <= 2, `listed at ${Math.round(eff)} ppm effective`);
+  assert.equal(eff, ASKED, `listed at ${Math.round(eff)} ppm effective`);
 });
 
 // ── OFFER-7: with no sale history, listings are trusted only when comparable ─
@@ -348,12 +341,12 @@ test("R2-4: the six-hour hold is for a price read from listings only — with sa
   const stepAt = movedAt.get(offer.id);
   assert.ok(stepAt, "which starts the hold");
   movedAt.set(offer.id, stepAt - 1000);
-  // Sales arrive: buyers pay 4,110 ppm, far under where the listings pull.
+  // Sales arrive: leases sell for 4,110 ppm, far under where the listings pull.
   history(t, Array.from({ length: 30 }, (_, i) => sale(i, 1_000_000, 0.05)));
   await s.autopilot.runOnce();
   assert.equal(s.magma.count("UpdateOffer"), 2, "priced from the sales in the next run");
   assert.equal(movedAt.get(offer.id), stepAt - 1000, "and a price from sales starts no hold of its own");
-  assert.ok(Math.abs(effective(offer) - 4110) <= 2, `at what buyers pay: ${Math.round(effective(offer))}`);
+  assert.equal(effective(offer), ASKED, "just under what leases sell for");
 });
 
 test("R2-4: the six-hour hold never keeps a price under the profit floor — on-chain fees rise right after a listing-based step and the price is lifted at once", async (t) => {
@@ -463,21 +456,22 @@ for (const autoSize of [false, true]) {
     assert.equal(r.shouldReprice, true);
     await s.autopilot.runOnce();
     assert.equal(offer.status, "ENABLED");
-    assert.ok(Math.abs(effective(offer) - 4110) <= 2, `down from 6,402 ppm effective to the 4,110 buyers pay: ${offer.feeRatePpm} ppm + ${offer.baseFeeSats} sat`);
+    assert.equal(effective(offer), ASKED, `down from 6,402 ppm effective: ${offer.feeRatePpm} ppm + ${offer.baseFeeSats} sat`);
     assert.equal(offer.totalSats - offer.lockedSats, 1_000_000, "and nothing is listed again");
   });
 }
 
-test("OFFER-6: a partly sold offer is not rewritten for a move of a hair — the market 1.4 % above its price changes nothing", async (t) => {
+test("OFFER-6: a partly sold offer is not rewritten for a move of a hair — a price 2.6 % under the one it should have stays", async (t) => {
   quiet(t);
   const s = sellerSetup(t, { chainBalance: 20_000_000, config: { ...SELLER_CFG, sellAutoRelist: false } });
   history(t, Array.from({ length: 30 }, (_, i) => sale(i, 1_000_000, 0.079))); // 6,493 ppm for 30 days
   asks(s, (i) => 3000 + i * 300);
-  const offer = s.magma.addOffer({ ...OFFER, totalSats: 3_000_000, lockedSats: 2_000_000, feeRatePpm: 6000 }); // 6,402 ppm effective
+  // It should ask 2 % less than that: 6,363. It asks 6,200.
+  const offer = s.magma.addOffer({ ...OFFER, totalSats: 3_000_000, lockedSats: 2_000_000, feeRatePpm: 6200, baseFeeSats: 0 });
   const { r } = await recOf(s, offer.id);
   assert.equal(r.state, "well_priced");
   await s.autopilot.runOnce();
-  assert.equal(offer.feeRatePpm, 6000);
+  assert.equal(offer.feeRatePpm, 6200);
   assert.equal(s.magma.count("UpdateOffer"), 0);
 });
 
@@ -491,7 +485,7 @@ test("OFFER-5: most sales are 60-day leases — auto-size leaves the offer's min
   const offer = s.magma.addOffer(OFFER);
   await s.autopilot.runOnce();
   assert.equal(offer.minBlockLength, 4320);
-  assert.equal(offer.feeRatePpm, 4110, "5 %/yr for 30 days, not for 60");
+  assert.deepEqual([offer.feeRatePpm, offer.baseFeeSats], [ASKED, 0], "what the 30-day leases sold for, not the 60-day ones");
   const write = s.autopilot.offerSyncStatus().offers[0]?.lastWrite;
   assert.ok(!write?.changed?.includes("min_block_length"), JSON.stringify(write));
 });
@@ -592,16 +586,16 @@ test("R2-5: auto-relist off and less left than any order that pays for its chann
   market(t, s);
   await feeRate(s, 2500);
   // 2.3M listed, 2M of it sold: 300k is left, and at 10 sat/vB an order has to
-  // be 540k to pay for its channel at the price the offer goes to.
+  // be 550k to pay for its channel at the price the offer goes to.
   const offer = s.magma.addOffer({ ...OFFER, totalSats: 2_300_000, lockedSats: 2_000_000 });
   await s.autopilot.runOnce();
   assert.equal(s.magma.count("UpdateOffer"), 1);
   const first = s.autopilot.offerSyncStatus().offers[0]!.lastWrite!;
   assert.match(
     String(first.reason),
-    /min channel raised to 540,000 sat: at today's fee rate a smaller order pays less than opening and closing its channel costs \(3,250 sat\) — the order lane would turn it down\. Less than that is still listed and auto-relist is off: the offer sells nothing until you list more$/,
+    /min channel raised to 550,000 sat: at today's fee rate a smaller order pays less than opening and closing its channel costs \(3,250 sat\) — the order lane would turn it down\. Less than that is still listed and auto-relist is off: the offer sells nothing until you list more$/,
   );
-  assert.deepEqual([offer.minSats, offer.totalSats - offer.lockedSats, offer.status], [540_000, 300_000, "ENABLED"], "the minimum is above what is listed, and nothing is listed again");
+  assert.deepEqual([offer.minSats, offer.totalSats - offer.lockedSats, offer.status], [550_000, 300_000, "ENABLED"], "the minimum is above what is listed, and nothing is listed again");
   const priced = [offer.feeRatePpm, offer.baseFeeSats];
   // The window the engine prices for is another one now, and it would take the
   // price down again (and the minimum up a second time). Nothing can be
@@ -610,9 +604,9 @@ test("R2-5: auto-relist off and less left than any order that pays for its chann
   assert.equal(r.shouldReprice, true, "the engine would move the price");
   for (let i = 0; i < 4; i++) await s.autopilot.runOnce();
   assert.equal(s.magma.count("UpdateOffer"), 1, "one write, then none");
-  assert.deepEqual([offer.feeRatePpm, offer.baseFeeSats, offer.minSats, offer.status], [...priced, 540_000, "ENABLED"]);
+  assert.deepEqual([offer.feeRatePpm, offer.baseFeeSats, offer.minSats, offer.status], [...priced, 550_000, "ENABLED"]);
   assert.deepEqual(s.autopilot.offerSyncStatus().offers[0]!.differences, [
-    "not repriced: less is listed (300,000 sat) than its smallest order (540,000 sat) and auto-relist is off — it sells nothing until you list more, and is priced again then",
+    "not repriced: less is listed (300,000 sat) than its smallest order (550,000 sat) and auto-relist is off — it sells nothing until you list more, and is priced again then",
   ]);
   // On-chain fees rise by a third: an order would have to be bigger still.
   // There is nothing to order, so the minimum isn't raised a second time.
@@ -620,7 +614,7 @@ test("R2-5: auto-relist off and less left than any order that pays for its chann
   assert.ok(paysAtMin(offer) < floor, `its smallest order (${paysAtMin(offer)} sat) no longer pays for a channel (${floor} sat)`);
   await s.autopilot.runOnce();
   assert.equal(s.magma.count("UpdateOffer"), 1, "no second raise");
-  assert.deepEqual([offer.minSats, offer.status], [540_000, "ENABLED"]);
+  assert.deepEqual([offer.minSats, offer.status], [550_000, "ENABLED"]);
   await feeRate(s, 2500);
   // The operator lists more: it is an offer like any other again.
   offer.totalSats = 4_000_000;
@@ -637,7 +631,7 @@ test("R2-5's offer, and on-chain fees fall so far that a reshape brings its smal
   await feeRate(s, 2500);
   const offer = s.magma.addOffer({ ...OFFER, totalSats: 2_300_000, lockedSats: 2_000_000 });
   await s.autopilot.runOnce();
-  assert.deepEqual([s.magma.count("UpdateOffer"), offer.minSats], [1, 540_000]);
+  assert.deepEqual([s.magma.count("UpdateOffer"), offer.minSats], [1, 550_000]);
   const priced = [offer.feeRatePpm, offer.baseFeeSats];
   // Hours later (a raised minimum is held for six), fees have fallen.
   t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 7 * 3_600_000 });
@@ -724,18 +718,23 @@ const market = (t: { after(fn: () => void): void }, s: S, apr = 0.05, askExtra: 
   asks(s, (i) => 3000 + i * 300, 8, askExtra);
 };
 
-// Review of P2, R25: the report reads what buyers pay as the price does.
-test("the report names what leases clear at for every size when the offer's own band sold too few — as its price is read", async (t) => {
+// Review of P2, R25: the report reads what the market pays as the price does.
+test("the report names what leases sell for at the offer's own size, whatever sizes were sold — as its price is read", async (t) => {
   quiet(t);
   const s = sellerSetup(t, { chainBalance: 20_000_000, config: SELLER_CFG });
-  // 30 sales of 1M; the offer's band (5M–10M) sold none.
-  market(t, s);
-  await feeRate(s, 2500);
-  s.magma.addOffer({ ...OFFER, minSats: 5_000_000, maxSats: 10_000_000, totalSats: 10_000_000 });
-  const rep = await s.autopilot.magmaReport();
-  assert.equal(rep.sell.clearing?.allSizes, true, JSON.stringify(rep.sell.clearing));
-  assert.equal(rep.sell.clearing?.medianPpm, 4110);
-  assert.ok(rep.sell.reasons.some((x) => /leases of every size clear around 4110 ppm for 30 days/.test(x)), JSON.stringify(rep.sell.reasons));
+  // 60 sales of 1M and 2M at 3,000 ppm + 600 sat; the offer's band (5M–10M) sold none.
+  history(
+    t,
+    Array.from({ length: 60 }, (_, i) => ({ ...sale(i % 29, i % 2 ? 1_000_000 : 2_000_000, 0), leasePpm: i % 2 ? 3600 : 3300 })),
+  );
+  asks(s, (i) => 3000 + i * 300);
+  await feeRate(s, 250);
+  const offer = s.magma.addOffer({ ...OFFER, minSats: 5_000_000, maxSats: 10_000_000, totalSats: 10_000_000 });
+  const { rep, r } = await recOf(s, offer.id);
+  const at = Math.round(3000 + 600 / Math.sqrt(5 * 10));
+  assert.deepEqual([rep.sell.clearing?.medianPpm, r.clearing?.medianPpm], [at, at], "before: the 3,300 to 3,600 ppm smaller channels brought");
+  assert.deepEqual([r.recommended.feeRatePpm, r.recommended.baseFeeSat], [2940, 588]);
+  assert.ok(rep.sell.reasons.some((x) => x.includes(`about ${at} ppm`)), JSON.stringify(rep.sell.reasons));
 });
 
 // Review of P2, R19: the one move an uncompetitive offer gets.
@@ -998,10 +997,10 @@ test("OFFER-12: an order Amboss returns as rejected, cancelled or unpaid is not 
   }));
   t.after(() => __setHistoryForTests([]));
   await refreshMagmaHistory(true);
-  const c = clearingFor({ minSizeSat: 250_000, maxSizeSat: 2_000_000, blocks: 4320 });
-  assert.equal(c?.count, 15, "the 15 sold leases and no other row");
-  assert.equal(c?.medianPpm, 4110);
-  assert.equal(c?.p75Ppm, 4110, "no price nobody paid");
+  const m = marketPrice();
+  assert.equal(m?.count, 15, "the 15 sold leases and no other row");
+  // 4,110 ppm in all, 1,500 of it Amboss's own fee on a 1M order.
+  assert.deepEqual([m?.ratePpm, m?.baseSat, m?.high], [2610, 0, 1], "no price nobody paid");
 });
 
 // ── OFFER-13: with no fee estimate, the engine and the lane use one cost ─────

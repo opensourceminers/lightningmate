@@ -2,6 +2,8 @@ import type { FetchMock, RecordedRequest } from "./fetchMock.js";
 import { hang } from "./fetchMock.js";
 import { ambossSpaceSchema, checkDocument, checkVariables, magmaSchema, parseOperation } from "./graphqlSchema.js";
 import type { AfterHook } from "./tmp.js";
+import { __setHistoryForTests, type MarketOrder } from "../../src/services/magmaHistory.js";
+import { linePpmAt, type LeaseSale, type PriceLine } from "../../src/services/magmaPricing.js";
 
 export const AMBOSS_SPACE = "https://api.amboss.space/graphql";
 const MAGMA = "https://magma.amboss.tech/graphql";
@@ -38,7 +40,7 @@ export interface MarketOfferSpec {
   conditions?: { condition: string; operator: string; value: string }[];
   filledOrders?: number;
   monthsListed?: number;
-  /** fees.amboss; default: the tier of the listed total (1500 ≤1M, 1000 ≤5M, 500 ≤50M, 350 above). */
+  /** fees.amboss; default: the tier of the listed total (1500 ≤1M, 1000 ≤5M, 750 ≤50M, 500 above). */
   ambossFee?: number;
   status?: string;
   /** The channel's asset (default BASE_ASSET, bitcoin). A Taproot-asset offer
@@ -54,9 +56,9 @@ export type MarketOffer = Required<Omit<MarketOfferSpec, "only">> & { only?: "le
 
 let nextId = 1;
 
-/** Amboss's fee grid as observed (2026-10): by listed total. */
+/** Amboss's fee grid as observed (2026-12-26): by listed total. */
 export const ambossFeeFor = (totalSats: number): number =>
-  totalSats <= 1_000_000 ? 1500 : totalSats <= 5_000_000 ? 1000 : totalSats <= 50_000_000 ? 500 : 350;
+  totalSats <= 1_000_000 ? 1500 : totalSats <= 5_000_000 ? 1000 : totalSats <= 50_000_000 ? 750 : 500;
 
 export class FakeMarket {
   readonly offers: MarketOffer[] = [];
@@ -230,4 +232,29 @@ export class FakeMarket {
       },
     };
   }
+}
+
+/** Channel sizes as orders have them: a median of 2.5M, one in nine of 20M. */
+const SOLD_SIZES = [500_000, 1_000_000, 1_000_000, 2_000_000, 2_500_000, 3_000_000, 5_000_000, 10_000_000, 20_000_000];
+
+/** `n` leases of those sizes sold at a price — a rate and a base — or `off(i)` times it. */
+export const salesOnLine = (n: number, line: PriceLine, off: (i: number) => number = () => 1): LeaseSale[] =>
+  Array.from({ length: n }, (_, i) => {
+    const sizeSat = SOLD_SIZES[i % SOLD_SIZES.length]!;
+    return { sizeSat, netPpm: linePpmAt(line, sizeSat) * off(i) };
+  });
+
+/** Amboss's order history: `n` leases sold at a price by other sellers, the
+ *  last one `everyHours`/4 ago and one every `everyHours` before it. What
+ *  their sellers got: __setHistoryForTests adds Amboss's own fee on top, as
+ *  Amboss's rows have it. */
+export const soldLeases = (n: number, line: PriceLine, o: { blocks?: number; everyHours?: number } = {}): MarketOrder[] => {
+  const every = (o.everyHours ?? 9.6) * 3_600_000;
+  return salesOnLine(n, line).map((s, i) => ({ at: Date.now() - every / 4 - i * every, sizeSat: s.sizeSat, blocks: o.blocks ?? 4320, apr: 0, leasePpm: s.netPpm, status: "FINISHED" }));
+};
+
+/** Those are the sales Amboss's history holds, until the test is over. */
+export function marketHistory(t: AfterHook, orders: MarketOrder[]): void {
+  __setHistoryForTests(orders);
+  t.after(() => __setHistoryForTests([]));
 }

@@ -115,7 +115,7 @@ const svc = new Lsps1Service(
   seller,
   settings,
   () => ({ maxChannelSats: 5_000_000, reserveSats: 50_000, maxDeploySats: 20_000_000 }),
-  () => ({ sellPricingMode: "balanced", adaptiveLevel: 0.5, offerFeeCaps: null }),
+  () => ({ sellPricingMode: "balanced", offerFeeCaps: null }),
   () => "",
   earnings,
   new ServiceFeeLedger(dir, null),

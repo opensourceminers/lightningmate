@@ -89,7 +89,7 @@ export function lspNode(
     opts.writeDenied?.length ? node.withoutPermission(...opts.writeDenied) : node.lnd,
     settings,
     () => caps,
-    () => ({ sellPricingMode: "balanced", adaptiveLevel: 0.5, offerFeeCaps: { feeRateCapPpm: 2_200, baseFeeCapSats: 1 } }),
+    () => ({ sellPricingMode: "balanced", offerFeeCaps: { feeRateCapPpm: 2_200, baseFeeCapSats: 1 } }),
     () => "",
     earnings,
     fees,

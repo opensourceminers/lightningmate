@@ -18,15 +18,16 @@ import { NO_EXTRA_TERMS, createOffer, getMyOffer, getMyOffers, termsOf, toggleOf
 import { MagmaDesk, afterLeaseNote, deadlineWords, type MagmaSellAction, type SellActionKind } from "./magmaDesk.js";
 import { CapitalLedger, OnchainMutex, channelsWith, listableSat, spendableOnchain, type Spendable } from "./capital.js";
 import {
-  BLOCKS_PER_YEAR,
-  DEFAULT_LEASE_BLOCKS,
-  clearingFor,
+  ambossFeeOf,
+  clearingAt,
   initMagmaHistory,
   keptLeaseBlocks,
+  marketPrice,
   priceFitsLease,
   refreshMagmaHistory,
   standardLeaseBlocks,
 } from "./magmaHistory.js";
+import { linePpmAt, lookedAt, searchToKeep, shareOfMarket, type PriceSearch, type PriceSpan, type PricingMode } from "./magmaPricing.js";
 import { assessEligibility, cachedPublicBook, publicBook, publicBookFailure, type Eligibility } from "./magmaEligibility.js";
 import type { LeaseBenchmark } from "./dashboard.js";
 import { MagmaPurchases, type MagmaPurchase, type PaymentReport } from "./magmaPurchases.js";
@@ -72,7 +73,6 @@ import {
   minSizeCoveringSat,
   smallestOrderPaysSat,
   standingMinimumStays,
-  preferredBaseFeeSats,
   saleAcceptFloorSats,
   saleCostFloorSats,
   type MagmaV2Report,
@@ -529,15 +529,6 @@ export interface OfferControl {
   costDisabledAt?: string;
 }
 
-/** A base-fee clock (PersistedState.offerBaseMoves). */
-interface BaseMove {
-  /** The base the market charges (the comparable offers' median). */
-  base: number;
-  /** The offer's base when the clock started: one moved since is another difference. */
-  offerBase: number;
-  since: string;
-}
-
 /** The last write to an offer (autopilot or manual) and what came of it. */
 export interface OfferWrite {
   at: string;
@@ -683,16 +674,8 @@ interface PersistedState {
    *  evidence for is not held down by a guess that failed. */
   feeProbeBacks?: Record<string, StepBackRecord>;
   lastSellRepriceAt: string | null;
-  /** Adaptive Magma pricing state (mode "auto"): the current 0..1 price level and
-   *  the fill bookkeeping that ratchets it up (sells fast) or down (sits unsold). */
-  sellAdaptiveLevel: number;
-  lastSellFilledCount: number;
-  lastSellFillAt: string | null;
-  /** One-shot repair of levels the removed downward ratchet drove to the floor. */
-  adaptiveRatchetMigrated?: boolean;
   /** One-shot: derived sellAutoSize for upgraded installs (see constructor). */
   sellAutoSizeMigrated?: boolean;
-  lastSellAdaptiveAdjustAt: string | null;
   /** One-time flag: bumped installs from the old 60-min default to 30 min. */
   intervalMigrated?: boolean;
   /** One-time flag: lowered the old aggressive fee ceiling (2000 → 1000 ppm). */
@@ -725,14 +708,12 @@ interface PersistedState {
    *  showed disabled at that moment (null: there was no sync to go by) — the
    *  ones to be listed again (OfferControl.listOnAt, applySwitchOn). */
   sellSwitchOn?: { at: string; disabled: string[] | null } | null;
-  /** Per offer: the base the market charges while it differs from the
-   *  offer's beyond the tolerance, since when it has stood at that level,
-   *  and the offer's base it was started against (magmaRecommend
-   *  baseFeeFollow, trackBaseMoves). */
-  offerBaseMoves?: Record<string, BaseMove>;
-  /** Per offer: when the autopilot last moved its base fee (a verified
-   *  write) — at most one move per BASE_FEE_MOVE_GAP_MS. */
-  offerBaseMovedAt?: Record<string, string>;
+  /** Per offer: where the search for the price it sells at stands
+   *  (magmaPricing nextSearch), and the record it learns from: when the offer
+   *  was for sale, and at which price (lookedAt). Both are the main run's to
+   *  write (runSell); dropped with the offer. */
+  offerSearch?: Record<string, PriceSearch>;
+  offerPriceLog?: Record<string, PriceSpan[]>;
   /** Per offer: when its price last followed LISTED offers (no sale
    *  history) — the next such step waits LISTED_MOVE_HOLD_MS. On disk, and
    *  dropped with the offer: in memory, every restart let one step come
@@ -815,17 +796,41 @@ export function sanitizeSellSwitchOn(raw: unknown): { at: string; disabled: stri
   return { at: r.at, disabled };
 }
 
-/** The base-fee clocks as they were saved, made safe: only entries with a
- *  base, an offer base and a time that parses (the engine reads them). */
-export function sanitizeBaseMoves(raw: unknown): Record<string, BaseMove> {
+const validShare = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v > 0;
+
+/** The offers' price searches as they were saved, made safe: a level above 0
+ *  (the engine puts it on the nearest one its mode has), a last step whose
+ *  time parses and a whole `bulk`. One without a level is dropped. */
+export function sanitizePriceSearch(raw: unknown): Record<string, PriceSearch> {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
-  const out: Record<string, BaseMove> = {};
-  for (const [id, m] of Object.entries(raw as Record<string, unknown>)) {
-    if (!m || typeof m !== "object") continue;
-    const e = m as { base?: unknown; offerBase?: unknown; since?: unknown };
-    if (validSats(e.base) && validSats(e.offerBase) && validTime(e.since)) out[id] = { base: e.base, offerBase: e.offerBase, since: e.since };
+  const out: Record<string, PriceSearch> = {};
+  for (const [id, v] of Object.entries(raw as Record<string, unknown>)) {
+    const e = (v && typeof v === "object" ? v : {}) as { level?: unknown; moved?: unknown; bulk?: unknown };
+    if (!validShare(e.level)) continue;
+    const m = (e.moved && typeof e.moved === "object" ? e.moved : {}) as { at?: unknown; dir?: unknown; why?: unknown };
+    const step = validTime(m.at) && (m.dir === "up" || m.dir === "down") && typeof m.why === "string";
+    const b = (e.bulk && typeof e.bulk === "object" ? e.bulk : {}) as { stockSat?: unknown; level?: unknown; left?: unknown };
+    out[id] = {
+      level: e.level,
+      ...(step ? { moved: { at: m.at as string, dir: m.dir as "up" | "down", why: m.why as string } } : {}),
+      ...(validShare(b.stockSat) && validShare(b.level) ? { bulk: { stockSat: b.stockSat, level: b.level, ...(b.left === true ? { left: true as const } : {}) } } : {}),
+    };
   }
   return out;
+}
+
+/** The offers' price records as they were saved, made safe: the whole
+ *  stretches of each, the rest dropped. */
+export function sanitizePriceLog(raw: unknown): Record<string, PriceSpan[]> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const whole = (v: unknown): PriceSpan[] => {
+    const s = (v && typeof v === "object" ? v : {}) as Partial<Record<keyof PriceSpan, unknown>>;
+    if (!validTime(s.from) || !validTime(s.to) || !validShare(s.share)) return [];
+    if (!validSats(s.feeRatePpm) || !validSats(s.baseFeeSats) || !validSats(s.minSat) || !validSats(s.maxSat)) return [];
+    const { from, to, feeRatePpm, baseFeeSats, share, minSat, maxSat } = s as PriceSpan;
+    return [{ from, to, feeRatePpm, baseFeeSats, share, minSat, maxSat, ...(s.ended === true ? { ended: true as const } : {}) }];
+  };
+  return Object.fromEntries(Object.entries(raw as Record<string, unknown>).flatMap(([id, v]) => (Array.isArray(v) ? [[id, v.flatMap(whole)] as const] : [])));
 }
 
 /** An automatic open handed to LND (PersistedState.channelOpening). */
@@ -1404,9 +1409,11 @@ interface OfferCtx {
   capitalOnly: boolean;
   /** The engine's price for the offer, and the lease that price is for
    *  (magmaRecommend.ts prices each offer for the lease it carries after the
-   *  autopilot's next write). `why`: what the move is, when it isn't the
-   *  market price moving (a base fee going to the market's). */
-  target: (off: MyOffer) => { fee: number; base: number; moved: boolean; lease: number; listed: boolean; why?: string } | null;
+   *  autopilot's next write). `move`: what the move is, with its numbers;
+   *  `why`: that, for one that is no move of the market's or the search's (a
+   *  price of nothing, or one under the profit floor, put right) — it waits
+   *  for nothing. */
+  target: (off: MyOffer) => { fee: number; base: number; moved: boolean; lease: number; listed: boolean; move: string; why?: string } | null;
   /** A sane size window (auto-size): null when the current one is fine. */
   reshape: (off: MyOffer) => { minSizeSats: number; maxSizeSats: number } | null;
   /** The lease the offer should promise (auto-size): its own where buyers
@@ -1953,10 +1960,6 @@ export class Autopilot {
       perTargetLastRebalanced: {},
       lastChannelOpenAt: null,
       lastSellRepriceAt: null,
-      sellAdaptiveLevel: 0.5,
-      lastSellFilledCount: 0,
-      lastSellFillAt: null,
-      lastSellAdaptiveAdjustAt: null,
       history: [],
     });
     // Must be read BEFORE the defaults are merged in below. Otherwise every
@@ -1986,11 +1989,11 @@ export class Autopilot {
     this.state.history = Array.isArray(this.state.history) ? this.state.history : [];
     // What "Resume" may switch on: the known switches only (sanitizePaused).
     this.state.paused = sanitizePaused(this.state.paused);
-    // The switch-on and the base-fee clocks too: read by the offer upkeep and
+    // The switch-on and the price searches too: read by the offer upkeep and
     // the engine, a value left half-written must not throw there.
     this.state.sellSwitchOn = sanitizeSellSwitchOn(this.state.sellSwitchOn);
-    this.state.offerBaseMoves = sanitizeBaseMoves(this.state.offerBaseMoves);
-    this.state.offerBaseMovedAt = sanitizeTimes(this.state.offerBaseMovedAt);
+    this.state.offerSearch = sanitizePriceSearch(this.state.offerSearch);
+    this.state.offerPriceLog = sanitizePriceLog(this.state.offerPriceLog);
     this.state.offerListedMovedAt = sanitizeTimes(this.state.offerListedMovedAt);
     // The last real accept floor: kept only whole (a time and a floor above 0).
     const lastFloor = this.state.lastSaleFloor as { at?: unknown; sats?: unknown } | null | undefined;
@@ -2060,18 +2063,19 @@ export class Autopilot {
     } else if (repairs.length > 0) {
       this.store.write(this.state);
     }
-    this.state.sellAdaptiveLevel ??= 0.5;
-    // One-time repair: the removed downward ratchet left long-running installs at
-    // a level near 0, i.e. priced at the very bottom of the ladder. Nothing about
-    // that level was earned by evidence, so lift anything below the midpoint back
-    // to it and let real fills move it up from there.
-    if (!this.state.adaptiveRatchetMigrated) {
-      if (this.state.sellAdaptiveLevel < 0.5) this.state.sellAdaptiveLevel = 0.5;
-      this.state.adaptiveRatchetMigrated = true;
-    }
-    this.state.lastSellFilledCount ??= 0;
-    this.state.lastSellFillAt ??= null;
-    this.state.lastSellAdaptiveAdjustAt ??= null;
+    // What priced an offer up to 0.10.1 — a level that only sales raised, and
+    // the clocks of a base fee that followed other listings' median: nothing
+    // reads them any more (the search per offer, offerSearch, took over).
+    for (const gone of [
+      "sellAdaptiveLevel",
+      "lastSellFilledCount",
+      "lastSellFillAt",
+      "adaptiveRatchetMigrated",
+      "lastSellAdaptiveAdjustAt",
+      "offerBaseMoves",
+      "offerBaseMovedAt",
+    ])
+      delete (this.state as unknown as Record<string, unknown>)[gone];
   }
 
   /** Whether writing to the node is possible at all. */
@@ -2149,10 +2153,9 @@ export class Autopilot {
     };
   }
 
-  /** Magma pricing the recommendations should reflect — the configured mode + the
-   *  live adaptive level — so the UI shows what the autopilot is actually doing. */
   /** What the engine needs to mirror the autopilot's actual behaviour: the price
-   *  level AND the capital caps, so the recommended size window can never exceed
+   *  mode, where each offer's search for its price stands AND the capital caps,
+   *  so the recommended size window can never exceed
    *  what the autopilot would really be willing to serve. Without the caps the
    *  Market page would advertise a size the autopilot then silently refuses. */
   /**
@@ -2164,8 +2167,11 @@ export class Autopilot {
    * offer the page recommended.)
    */
   magmaOverrides(): {
-    sellPricingMode: "fast" | "balanced" | "premium" | "auto";
-    adaptiveLevel: number;
+    sellPricingMode: PricingMode;
+    autoPrice: boolean;
+    priceSearch: Record<string, PriceSearch>;
+    priceLog: Record<string, PriceSpan[]>;
+    lookGapMs: number;
     maxSellSizeSat: number;
     onchainReserveSat: number;
     offerFeeCaps: OfferFeeCaps;
@@ -2174,13 +2180,15 @@ export class Autopilot {
     operatorOfferIds: string[];
     heldFloorOfferIds: string[];
     windowsHeld: boolean;
-    baseMoves: Record<string, { since?: string; offerBase?: number; movedAt?: string }>;
     lastKnownFeePerVbyte: number | null;
   } {
     const c = this.state.config;
     return {
       sellPricingMode: c.sellPricingMode,
-      adaptiveLevel: this.state.sellAdaptiveLevel,
+      autoPrice: c.sellEnabled && c.sellAutoReprice,
+      priceSearch: this.state.offerSearch ?? {},
+      priceLog: this.state.offerPriceLog ?? {},
+      lookGapMs: feeSellableGapMs(c.intervalMinutes),
       // A channel bigger than the whole deploy budget can never be served, so the
       // effective ceiling is the smaller of the two.
       maxSellSizeSat: Math.max(0, Math.min(c.sellMaxChannelSats, c.sellMaxDeploySats)),
@@ -2196,15 +2204,6 @@ export class Autopilot {
         .map(([id]) => id),
       heldFloorOfferIds: [...this.offerFloorRaisedAt.keys()].filter((id) => this.offerFloorHeld(id)),
       windowsHeld: this.magma.ordersPending() > 0,
-      // Since when each offer's base has differed from the market's, at the
-      // market's present level, and when its base last moved (baseFeeFollow).
-      baseMoves: Object.fromEntries(
-        [...new Set([...Object.keys(this.state.offerBaseMoves ?? {}), ...Object.keys(this.state.offerBaseMovedAt ?? {})])].map((id) => {
-          const m = this.state.offerBaseMoves?.[id];
-          const movedAt = this.state.offerBaseMovedAt?.[id];
-          return [id, { ...(m ? { since: m.since, offerBase: m.offerBase } : {}), ...(movedAt ? { movedAt } : {}) }];
-        }),
-      ),
       // The on-chain fee rate LND last gave (saleFeeFloor): while its estimate
       // fails, the engine costs a channel at this one — as the order lane's
       // floor does — not at 1 sat/vB (review 2026-11-10, OFFER-13).
@@ -4955,27 +4954,8 @@ export class Autopilot {
     this.laneLast.delete("offers");
     this.applySwitchOn(offers);
 
-    // Adaptive pricing (mode "auto"): ratchet the level UP when an order fills —
-    // you could have charged more — and hold it otherwise.
-    //
-    // There is deliberately NO downward ratchet any more. The old version cut the
-    // level by 0.1 for every day without a fill, which sounds like price discovery
-    // and is not: Magma's buy call carries no offer id, so Amboss picks the
-    // seller and being cheaper does not make you more likely to be picked. On this
-    // node that loop ran for months, walked the level to 0, and left the offer at
-    // roughly a fifth of the real clearing price — still unsold, now unprofitable
-    // too.
     // Nothing listed: nothing a spend can have left unfunded.
     if (opts.capitalOnly && !offers.some((o) => o.status === "ENABLED")) return out;
-    if (cfg.sellPricingMode === "auto" && cfg.sellAutoReprice && !opts.capitalOnly) {
-      const filledNow = offers.reduce((s, o) => s + o.filledOrders, 0);
-      if (filledNow > this.state.lastSellFilledCount) {
-        this.state.sellAdaptiveLevel = Math.min(1, this.state.sellAdaptiveLevel + 0.15);
-        this.state.lastSellFillAt = new Date().toISOString();
-        this.state.lastSellAdaptiveAdjustAt = new Date().toISOString();
-      }
-      this.state.lastSellFilledCount = filledNow;
-    }
 
     let rec: MagmaV2Report | null = null;
     if ((cfg.sellAutoReprice || cfg.sellAutoSize) && !opts.capitalOnly) {
@@ -4991,6 +4971,21 @@ export class Autopilot {
     const recByOffer = new Map(
       (rec?.sell.recommendations ?? []).filter((r) => r.offerId).map((r) => [r.offerId as string, r] as const),
     );
+    // Each offer's search for the price it sells at, as this look left it. Only
+    // the run keeps it: a page's report shows the step that is due, and takes
+    // none. (Only offers whose price is the autopilot's have one.) And what
+    // the offers asked until now goes into their price records — as read
+    // above, and once more as this run leaves them, so that what an offer
+    // sells before the next run is on record at the price it sold at.
+    const searchedBefore = this.state.offerSearch ?? {};
+    if (!givenUp()) {
+      const looked = [...recByOffer].flatMap(([id, r]) => {
+        const keep = r.search && searchToKeep(searchedBefore[id], r.search, cfg.sellPricingMode);
+        return keep ? [[id, keep] as const] : [];
+      });
+      if (looked.length > 0) this.state.offerSearch = { ...searchedBefore, ...Object.fromEntries(looked) };
+      this.notePrices(offers, recByOffer, readAt);
+    }
 
     // The price the engine would like — handed out ONLY when the operator has
     // delegated pricing. The recommendation is also fetched for auto-sizing,
@@ -5001,16 +4996,23 @@ export class Autopilot {
       const r = recByOffer.get(off.id);
       if (!r) return null;
       // What the move is, when it isn't the market price moving: a price of
-      // nothing replaced, a price under the profit floor raised (it is raised
-      // first, whatever else the engine says — magmaRecommend), or a base
-      // fee going to the market's.
+      // nothing replaced, or a price under the profit floor raised (it is
+      // raised first, whatever else the engine says — magmaRecommend).
       const why = listedForFree(off)
         ? `priced at the engine's ${fmtSat(r.recommended.feeRatePpm)} ppm + ${fmtSat(r.recommended.baseFeeSat)} sat (Amboss had it at 0 ppm + 0 sat)`
         : r.state === "below_profit_floor"
           ? `below its profit floor (${fmtSat(r.economics.profitFloorEffectivePpm)} ppm effective) — raised to the engine's ${fmtSat(r.recommended.feeRatePpm)} ppm + ${fmtSat(r.recommended.baseFeeSat)} sat`
-          : r.baseOnly
-            ? `base fee set to ${fmtSat(r.recommended.baseFeeSat)} sat (was ${fmtSat(off.baseFeeSats)}) — what comparable offers charge; the rate makes up the rest, so the price at the representative size √(min·max) stays`
-            : undefined;
+          : undefined;
+      // Any other move, with its numbers: the decision log is where a price is
+      // looked up later. A step the search took since the offer has had its
+      // price says why — this run's, or one a sold-out offer waited with.
+      const step = r.search?.moved;
+      const pricedAt = Date.parse(this.state.offerPrices?.[off.id]?.at ?? "");
+      const stepNow = step && (step !== searchedBefore[off.id]?.moved || Date.parse(step.at) > pricedAt) ? step : null;
+      const from = `${fmtSat(off.feeRatePpm)} ppm + ${fmtSat(off.baseFeeSats)} sat`;
+      const to = `${fmtSat(r.recommended.feeRatePpm)} ppm + ${fmtSat(r.recommended.baseFeeSat)} sat`;
+      const at = r.marketShare === null ? "" : ` (${Math.round(r.marketShare * 100)}% of the market's price)`;
+      const move = stepNow ? `price a step ${stepNow.dir}, ${from} → ${to}${at}: ${stepNow.why}` : `price moved with the market's, ${from} → ${to}${at}`;
       return {
         fee: r.recommended.feeRatePpm,
         base: r.recommended.baseFeeSat,
@@ -5018,6 +5020,7 @@ export class Autopilot {
         lease: r.recommended.minBlockLength,
         // Read from listed offers: no sale history to price from.
         listed: !r.clearing,
+        move,
         ...(why ? { why } : {}),
       };
     };
@@ -5113,11 +5116,10 @@ export class Autopilot {
     for (const id of Object.keys(this.state.offerPrices ?? {})) {
       if (!offers.some((o) => o.id === id)) delete this.state.offerPrices?.[id];
     }
-    for (const id of Object.keys(this.state.offerBaseMoves ?? {})) {
-      if (!offers.some((o) => o.id === id)) delete this.state.offerBaseMoves?.[id];
-    }
-    for (const id of Object.keys(this.state.offerBaseMovedAt ?? {})) {
-      if (!offers.some((o) => o.id === id)) delete this.state.offerBaseMovedAt?.[id];
+    // (What a price search has learned takes months: one answer without any
+    // offer doesn't take it. It goes once there is another offer.)
+    for (const kept of offers.length > 0 ? [this.state.offerSearch, this.state.offerPriceLog] : []) {
+      for (const id of Object.keys(kept ?? {})) if (!offers.some((o) => o.id === id)) delete kept?.[id];
     }
     for (const id of Object.keys(this.state.offerListedMovedAt ?? {})) {
       if (!offers.some((o) => o.id === id)) delete this.state.offerListedMovedAt?.[id];
@@ -5228,6 +5230,7 @@ export class Autopilot {
             this.rememberPrice({ id, ...terms });
             // What is wanted for it is what was sent — not what Amboss shows.
             if (created) entries.push(this.syncEntry(created, { ...fieldsOf(created), ...terms }, write));
+            recByOffer.set(id, createRec);
             out.push({ orderId: id, action: "create", sizeSats: terms.totalSizeSats, ok: true });
           }
         } catch (err) {
@@ -5237,6 +5240,7 @@ export class Autopilot {
         }
       }
     }
+    this.notePrices(entries.map((e) => ({ id: e.offerId, ...e.amboss })), recByOffer, Date.now());
     sync.offers = entries;
     sync.at = new Date().toISOString();
     // Switched off (or paused) during the run: whatever was written before
@@ -5744,14 +5748,6 @@ export class Autopilot {
       write.verified = off.length === 0;
       if (write.verified) {
         this.rememberPrice(read);
-        // The base moved: the clock that led to it is spent — the next report
-        // must not follow the market's next move at once on its account — and
-        // the next move waits BASE_FEE_MOVE_GAP_MS.
-        const clock = this.state.offerBaseMoves?.[offerId];
-        if (clock && clock.offerBase !== read.baseFeeSats) {
-          delete this.state.offerBaseMoves?.[offerId];
-          this.state.offerBaseMovedAt = { ...(this.state.offerBaseMovedAt ?? {}), [offerId]: new Date().toISOString() };
-        }
         if (attempt > 1) write.reason = `${write.reason ? `${write.reason} — ` : ""}stored on the second try (the first read back different)`;
         return read;
       }
@@ -6165,10 +6161,9 @@ export class Autopilot {
     // run moved the price back down and the minimum up again, two writes for
     // an offer that sells nothing (review of P2 of the 2026-11 programme,
     // R2-5). A reshape that brings the window back within the listing ends it.
-    // Only the move that follows the market is held: a price of nothing, a
-    // price under the profit floor and the base fee's split are still put
-    // right — they leave the price at √(min·max) where it is or lift it once,
-    // and none of them comes back the run after.
+    // Only the move that follows the market is held: a price of nothing and a
+    // price under the profit floor are still put right — they lift it once, and
+    // neither comes back the run after.
     const unorderable = !manual && !cfg.sellAutoRelist && off.availableSats < off.minSizeSats && !(shape && ctx.ordersPending === 0);
     if (!manual) {
       // The lease first: a price holds only for the lease it is for. The
@@ -6195,7 +6190,7 @@ export class Autopilot {
           w.baseFeeSats = t.base;
           repriced = true;
           listedMove = t.listed && !t.why;
-          const move = t.why ?? "market price moved";
+          const move = t.why ?? t.move;
           reasons.push(
             t.lease === leaseAfter
               ? move
@@ -6500,38 +6495,6 @@ export class Autopilot {
     this.persist();
   }
 
-  /**
-   * The base-fee clocks (magmaRecommend baseFeeFollow): an offer whose base
-   * differs from the market's beyond the tolerance gets one when a report
-   * first says so, kept while reports go on saying it about the same base of
-   * the offer's and the market's stays at the level it started at (within
-   * the tolerance — a move beyond starts it afresh). Back within the
-   * tolerance, it goes; the offer's base moved — by the autopilot's write
-   * (writeTerms drops it at once and stamps the move) or any other — it
-   * starts afresh. The engine reads them (magmaOverrides baseMoves): the base
-   * follows at once when far off, else once the market's has held for 1.5 h
-   * — a median one listing flips is never followed — and never sooner than
-   * 6 h after the last base move.
-   */
-  private trackBaseMoves(recs: MagmaSellRecommendation[]): void {
-    const now = new Date().toISOString();
-    const before = this.state.offerBaseMoves ?? {};
-    const moves = { ...before };
-    for (const r of recs) {
-      if (!r.offerId || r.baseFeeDiffers === undefined || !r.current) continue;
-      const prev = moves[r.offerId];
-      if (r.baseFeeDiffers && r.baseFeeMarketSat != null) {
-        // The same difference while the market's base stays at the level the
-        // clock started at; one that moved beyond the tolerance settles anew.
-        const same = prev && prev.offerBase === r.current.baseFeeSat && preferredBaseFeeSats(prev.base, r.baseFeeMarketSat) === prev.base;
-        moves[r.offerId] = same ? prev : { base: r.baseFeeMarketSat, offerBase: r.current.baseFeeSat, since: now };
-      } else delete moves[r.offerId];
-    }
-    if (JSON.stringify(moves) === JSON.stringify(before)) return;
-    this.state.offerBaseMoves = moves;
-    this.persist();
-  }
-
   /** The operator created or edited the offer by hand (or took it over): its
    *  terms are theirs until they hand it back (resumeOfferAutomation). Who
    *  disabled it, if anyone, is unchanged — an edit is not a status click. */
@@ -6604,16 +6567,14 @@ export class Autopilot {
   async magmaReport(key: string = this.amboss.getKey()): Promise<MagmaV2Report> {
     // The lane's own sellable figure, where it can be read: "what your wallet
     // can fund now" is what the lane would accept now.
-    const sellableNowSat = await this.sellCapital()
-      .then((c) => c.maxChannelSat)
-      .catch(() => null);
-    const inputs = { ...this.magmaOverrides(), sellableNowSat, laneOpens: (id: string) => this.magma.opensItself(id) };
-    return getMagmaRecommendations(this.readLnd, key, inputs).then((report) => {
-      // Every report keeps the base-fee clocks — the upkeep's and the pages':
-      // an offer the autopilot doesn't price has its recommendation too.
-      this.trackBaseMoves(report.sell.recommendations);
-      return report;
-    });
+    const capital = await this.sellCapital().catch(() => null);
+    const inputs = {
+      ...this.magmaOverrides(),
+      sellableNowSat: capital?.maxChannelSat ?? null,
+      listableNowSat: capital?.listableSat ?? null,
+      laneOpens: (id: string) => this.magma.opensItself(id),
+    };
+    return getMagmaRecommendations(this.readLnd, key, inputs);
   }
 
   /** The report the pages read — shared (see magmaReportShared). */
@@ -6705,9 +6666,10 @@ export class Autopilot {
    *  - selling is better than "not realistic" (the eligibility check, D8);
    *  - the lease income it can expect — offers like this node's fill ~N
    *    times a year (capped by its own offer's record once listed
-   *    MAGMA_OWN_RECORD_DAYS: magmaFillsPerYear), each netting the clearing
-   *    price of comparable leases minus the on-chain costs and the service
-   *    fee — beats what a sat of this node's month-old channels earned
+   *    MAGMA_OWN_RECORD_DAYS: magmaFillsPerYear), each netting what leases
+   *    sell for (marketPrice: Amboss's own fee not in it) minus the on-chain
+   *    costs and the service fee — beats what a sat of this node's month-old
+   *    channels earned
    *    (capacity-weighted: the figure the payback check quotes; before, the
    *    MEDIAN channel — 0 on a node where most channels route nothing, so any
    *    lease income deferred every open, for good).
@@ -6744,14 +6706,11 @@ export class Autopilot {
     const record = mine.length && Number.isFinite(since) ? { fills: mine.reduce((s, o) => s + o.filledOrders, 0), listedDays: (Date.now() - since) / 86_400_000 } : null;
     const comparablePerYear = e.comparable.fillsPerMonth * 12;
     const fills = magmaFillsPerYear(comparablePerYear, record);
-    const clearing = clearingFor({ minSizeSat: 0, maxSizeSat: Math.max(1, e.own.maxChannelSat || e.own.listableSat) });
-    if (!clearing || fills.perYear <= 0) return keep(none);
-    const fillSize = Math.min(e.own.maxChannelSat || e.own.listableSat, clearing.medianSizeSat);
+    const market = marketPrice({ ambossFeePpm: ambossFeeOf(book?.offers) });
+    if (!market || fills.perYear <= 0) return keep(none);
+    const fillSize = Math.min(e.own.maxChannelSat || e.own.listableSat, market.medianSizeSat);
     const costs = await onchainCosts(this.readLnd);
-    const netPerFill =
-      clearing.medianApr * fillSize * (DEFAULT_LEASE_BLOCKS / BLOCKS_PER_YEAR) * (1 - saleFeeConfig().bps / 10_000) -
-      costs.openCostSat -
-      costs.closeCostSat;
+    const netPerFill = (linePpmAt(market, fillSize) / 1_000_000) * fillSize * (1 - saleFeeConfig().bps / 10_000) - costs.openCostSat - costs.closeCostSat;
     if (netPerFill <= 0) return keep(none);
     const leasePpmYear = Math.round(((fills.perYear * netPerFill) / e.own.listableSat) * 1_000_000);
     // What a sat of month-old channels earned, capacity-weighted (the payback
@@ -6815,8 +6774,8 @@ export class Autopilot {
   }
 
   /**
-   * The Overview's lease benchmark (D12): the clearing rate of comparable
-   * sales where this node can sell, else that it can't yet. Never throws —
+   * The Overview's lease benchmark (D12): what leases sell for a year, where
+   * this node can sell, else that it can't yet. Never throws —
    * and never waits for Amboss: the Overview loads on LND alone. Before, every
    * Overview load (each minute, for every user, Magma user or not) asked
    * Amboss for this node's sold capital and, with no answer cached, for the
@@ -6832,10 +6791,11 @@ export class Autopilot {
   async leaseBenchmark(): Promise<LeaseBenchmark> {
     let e: Eligibility | null = null;
     let failed = false;
+    let book: NonNullable<ReturnType<typeof cachedPublicBook>>["book"] | null = null;
     try {
       const own = await getOwnPubkey(this.readLnd);
       const cached = cachedPublicBook(own);
-      let book = cached?.book ?? null;
+      book = cached?.book ?? null;
       if (!cached?.fresh) {
         // Deduplicated with any fetch under way; never rejects.
         const fetching = publicBook(own).catch(() => null);
@@ -6849,7 +6809,7 @@ export class Autopilot {
     if (!e || e.verdict === "unknown") {
       return {
         status: "unknown",
-        grossAprPct: null,
+        aprPct: null,
         sales: null,
         windowDays: null,
         text: failed ? `the Magma market could not be read${torVia()} — asked again in a few minutes` : "the Magma market is being read",
@@ -6858,21 +6818,22 @@ export class Autopilot {
     if (e.verdict === "not_realistic") {
       return {
         status: "not_realistic",
-        grossAprPct: null,
+        aprPct: null,
         sales: null,
         windowDays: null,
         text: "Magma selling is not realistic for this node yet — offers like yours don't sell",
       };
     }
-    const clearing = clearingFor({ minSizeSat: 0, maxSizeSat: Math.max(1, e.own.maxChannelSat || e.own.listableSat) });
-    if (!clearing) return { status: "no_data", grossAprPct: null, sales: null, windowDays: null, text: "no completed Magma leases of your size to compare with" };
+    const market = marketPrice({ ambossFeePpm: ambossFeeOf(book?.offers) });
+    if (!market) return { status: "no_data", aprPct: null, sales: null, windowDays: null, text: "no completed Magma leases to compare with" };
+    const clearing = clearingAt(market, Math.max(1, Math.min(e.own.maxChannelSat || e.own.listableSat || market.medianSizeSat, market.medianSizeSat)));
     const pct = Math.round(clearing.medianApr * 10_000) / 100;
     return {
       status: "eligible",
-      grossAprPct: pct,
+      aprPct: pct,
       sales: clearing.count,
       windowDays: clearing.windowDays,
-      text: `comparable Magma leases cleared at ~${pct}%/yr (gross, what buyers paid — ${clearing.count} sales in ${clearing.windowDays} days)`,
+      text: `Magma leases sell for ~${pct}%/yr to their sellers, before on-chain costs (${clearing.count} sales in ${clearing.windowDays} days)`,
     };
   }
 
@@ -7151,6 +7112,31 @@ export class Autopilot {
     }
     all.push(...Object.values(this.state.offerPrices ?? {}));
     return all.filter((p) => !listedForFree(p)).map(({ feeRatePpm, baseFeeSats }) => ({ feeRatePpm, baseFeeSats }));
+  }
+
+  /** One look at the offers for their price records (offerPriceLog) — of
+   *  those the engine looked at too: it says what the market pays. */
+  private notePrices(
+    offers: Pick<MyOffer, "id" | "status" | "feeRatePpm" | "baseFeeSats" | "minSizeSats" | "maxSizeSats" | "availableSats">[],
+    recs: Map<string, MagmaSellRecommendation>,
+    atMs: number,
+  ): void {
+    const log = { ...(this.state.offerPriceLog ?? {}) };
+    for (const o of offers) {
+      const rec = recs.get(o.id);
+      if (!rec) continue;
+      const maxSat = Math.min(o.maxSizeSats, o.availableSats);
+      const forSale = o.status === "ENABLED" && maxSat >= o.minSizeSats && !listedForFree(o);
+      const market = rec.clearing;
+      log[o.id] = lookedAt(log[o.id] ?? [], {
+        atMs,
+        gapMs: feeSellableGapMs(this.state.config.intervalMinutes),
+        offer: forSale ? { feeRatePpm: o.feeRatePpm, baseFeeSats: o.baseFeeSats, minSat: o.minSizeSats, maxSat } : null,
+        // At the size most orders have, as far as it takes them.
+        share: market && shareOfMarket({ ratePpm: o.feeRatePpm, baseSat: o.baseFeeSats }, market, Math.min(maxSat, Math.max(o.minSizeSats, market.medianSizeSat))),
+      });
+    }
+    this.state.offerPriceLog = log;
   }
 
   /** An offer's price, kept while it isn't free — what goes back on when

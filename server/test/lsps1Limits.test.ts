@@ -371,7 +371,7 @@ test("LSP-11: write mode off with an order paid before: nothing here can open or
     undefined, // no write client: LM_ENABLE_WRITE=false
     settings,
     () => ({ maxChannelSats: 10_000_000, reserveSats: 50_000, maxDeploySats: 50_000_000 }),
-    () => ({ sellPricingMode: "balanced", adaptiveLevel: 0.5, offerFeeCaps: null }) as never,
+    () => ({ sellPricingMode: "balanced", offerFeeCaps: null }) as never,
     () => "",
     new EarningsLog(dir),
     new ServiceFeeLedger(dir, null),

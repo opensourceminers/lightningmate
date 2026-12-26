@@ -505,7 +505,7 @@ test("M1: the min raise is the cover check's own — a pass with no market repor
   const s = liveSetup(t, { feeSatPerVb: 1 });
   await s.autopilot.runOnce();
   const before = s.offer.minSats;
-  setFeeRate(s, 20);
+  setFeeRate(s, 22);
   const floor = await s.autopilot.saleFeeFloorSats();
   // The lane's floor with room over it (OFFER-10): the room the upkeep writes
   // needs an order larger than the 2M this node funds, so the smaller room a

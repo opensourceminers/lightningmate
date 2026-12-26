@@ -166,7 +166,7 @@ test("the activity feed shows a rebalance once, as what it cost — and funding 
     {
       ownCapitalSats: 0,
       rebalanceFeesSats: 42,
-      leaseBenchmark: { status: "unknown", grossAprPct: null, sales: null, windowDays: null, text: "" },
+      leaseBenchmark: { status: "unknown", aprPct: null, sales: null, windowDays: null, text: "" },
       magmaRefusals: [],
       ownPubkey: own,
       channelTxids: { opens: new Set(["f1".repeat(32)]), closes: new Set(["c1".repeat(32)]) },
@@ -208,7 +208,7 @@ test("a channel still closing: its closing transaction and the fee bump spending
     {
       ownCapitalSats: 0,
       rebalanceFeesSats: 0,
-      leaseBenchmark: { status: "unknown", grossAprPct: null, sales: null, windowDays: null, text: "" },
+      leaseBenchmark: { status: "unknown", aprPct: null, sales: null, windowDays: null, text: "" },
       magmaRefusals: [],
       channelTxids: { opens: new Set(), closes: new Set([commit]), closingNow: new Set([commit]), closeTitles: new Map([[commit, "ACINQ"]]) },
     },
@@ -255,7 +255,7 @@ test("a send funded by a close's payout stays a send — a long-closed cooperati
     {
       ownCapitalSats: 0,
       rebalanceFeesSats: 0,
-      leaseBenchmark: { status: "unknown", grossAprPct: null, sales: null, windowDays: null, text: "" },
+      leaseBenchmark: { status: "unknown", aprPct: null, sales: null, windowDays: null, text: "" },
       magmaRefusals: [],
       channelTxids: {
         opens: new Set(),

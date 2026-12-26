@@ -75,13 +75,13 @@ export interface AutopilotConfig {
   /** Keep the offer's size window and lease length in a sane, standard shape,
    *  up to sellMaxChannelSats. Separate from pricing on purpose. */
   sellAutoSize: boolean;
-  /** Pricing level when auto-pricing, on what buyers actually paid: fast (their
-   *  25th percentile — the "Low" mode; never below the profit floor, and 5 %
-   *  over it where the floor sets the price), balanced
-   *  (the median), premium (the 75th percentile), or auto (between their 25th
-   *  and 75th percentile: starts in the middle and steps up that range after
-   *  each sale; it never steps down on its own, but it follows the market —
-   *  when buyers pay less, the price comes down with it). */
+  /** Where auto-pricing starts, against what buyers pay (modeLevels in
+   *  magmaPricing.ts): fast (the "Low" mode: the low quartile, at least 5 %
+   *  under the market), balanced ("Market": 2 % under it), premium (the high
+   *  quartile, held) or auto (as balanced, and up as far as premium). All but
+   *  premium then search in 5 % steps: down while fitting purchases go to
+   *  other sellers, never under 60 % of the market nor under the profit
+   *  floor, and up again once orders come. */
   sellPricingMode: "fast" | "balanced" | "premium" | "auto";
   /** Advertise routable size: keep each channel's max_htlc just under its
    *  spendable balance (power-of-2 buckets) so senders skip depleted channels. */

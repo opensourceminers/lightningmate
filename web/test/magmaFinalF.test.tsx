@@ -1,24 +1,12 @@
 /**
- * Market → Sell after the final review (2026-10-25): the base fee the engine
- * keeps, the banner for orders waiting on you, the switch-off dialog with
- * offers listed, and the owner note's wording.
+ * Market → Sell after the final review (2026-10-25): the banner for orders
+ * waiting on you, the switch-off dialog with offers listed, and the owner
+ * note's wording.
  */
 import "./helpers/browserGlobals";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { baseFeeFollow, disableSellingMessage, offerOwner, pendingOrdersBanner } from "../src/magmaView";
-
-test("a base the engine keeps (the market's would push the smallest order below cost) reads 'kept' — never '→ 568 next run' for a move that won't come", () => {
-  type Report = Parameters<typeof baseFeeFollow>[1];
-  const rec = (r: Record<string, unknown>) => ({ sell: { recommendations: [{ offerId: "o1", ...r }] } }) as unknown as Report;
-  const kept = baseFeeFollow({ id: "o1", baseFeeSats: 1500 }, rec({ baseFeeDiffers: true, baseFeeMarketSat: 568, baseFeeKept: true }), true);
-  assert.equal(kept?.cell, "kept");
-  assert.match(kept!.title, /^Comparable offers charge 568 sat base; this offer keeps its own: with the market's, its smallest order would pay less than opening and closing its channel costs at today's fee rate/);
-  // Not for an offer the autopilot doesn't price.
-  assert.equal(baseFeeFollow({ id: "o1", baseFeeSats: 1500 }, rec({ baseFeeDiffers: true, baseFeeMarketSat: 568, baseFeeKept: true }), false), null);
-  // A move that comes still says when.
-  assert.equal(baseFeeFollow({ id: "o1", baseFeeSats: 1500 }, rec({ baseFeeDiffers: true, baseFeeMarketSat: 568 }), true)?.cell, "→ 568 next run");
-});
+import { disableSellingMessage, offerOwner, pendingOrdersBanner } from "../src/magmaView";
 
 test("the Sell banner asks a decision of orders awaiting approval, and the Open click of paid ones the lane doesn't open (before: 'accept or reject in time' for both)", () => {
   assert.equal(pendingOrdersBanner({ pendingSellerOrders: 0, pendingSellerOpens: 0 }), null);

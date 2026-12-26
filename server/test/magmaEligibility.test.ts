@@ -21,7 +21,7 @@ import { ambossFeePpmFor } from "../src/services/magmaBuy.js";
 import { __setHistoryForTests } from "../src/services/magmaHistory.js";
 import { lndEstimatesFee, sellerSetup, suggestion, type AutopilotSeams } from "./helpers/autopilot.js";
 import { installFetchMock } from "./helpers/fetchMock.js";
-import { FakeMarket, ambossFeeFor } from "./helpers/market.js";
+import { FakeMarket, ambossFeeFor, marketHistory, soldLeases } from "./helpers/market.js";
 import { AMBOSS_API } from "./helpers/amboss.js";
 import { startApi } from "./helpers/apiHarness.js";
 import { FakeLnd } from "./helpers/fakeLnd.js";
@@ -59,7 +59,7 @@ function measuredBook(): BookOffer[] {
     ...Array.from({ length: 4 }, (_, i) => offer({ totalSats: 4_000_000, sellerScore: 60 + i, filledOrders: 0, createdAt: monthsAgo(4) })),
     // Exactly 1M (Amboss fee 1500): none sold.
     ...Array.from({ length: 6 }, () => offer({ totalSats: 1_000_000, sellerScore: 2, filledOrders: 0 })),
-    // 5–50M (500) and > 50M (350): the ones that sell.
+    // 5–50M (750) and > 50M (500): the ones that sell.
     ...Array.from({ length: 6 }, (_, i) => offer({ totalSats: 20_000_000, sellerScore: 30 + i * 10, filledOrders: 5 + i })),
     ...Array.from({ length: 6 }, (_, i) => offer({ totalSats: 200_000_000, sellerScore: 70 + i * 4, filledOrders: 40 + i * 5, createdAt: monthsAgo(12) })),
   ];
@@ -67,7 +67,7 @@ function measuredBook(): BookOffer[] {
 
 test("the Amboss fee tiers are read off the live book — each reaching up to the largest total listed in it (≤1M → 1,500; above → 1,000)", () => {
   const tiers = feeTiers(measuredBook());
-  assert.deepEqual(tiers.map((t) => t.ambossFee), [1500, 1000, 500, 350]);
+  assert.deepEqual(tiers.map((t) => t.ambossFee), [1500, 1000, 750, 500]);
   assert.equal(tiers[0].maxSat, 1_000_000);
   assert.deepEqual(tiers.map((t) => t.upTo), [1_000_000, 5_000_000, 20_000_000, null]);
   // Before: the boundary sat between 1M and the next tier's smallest listing
@@ -115,9 +115,9 @@ test("dollar-sized buy orders must fit at the market rate AND at the node's own 
 
 test("deeper listings are judged against their own tier: 20M listable is 'realistic' where offers like it fill monthly, 'possible but slow' where they fill a few times a year", () => {
   const e = assessEligibility(book(measuredBook(), { sellerScore: 0 }), { listableSat: 20_000_000, maxChannelSat: 5_000_000 }, NOW);
-  assert.equal(e.tier?.ambossFee, 500);
+  assert.equal(e.tier?.ambossFee, 750);
   assert.equal(e.verdict, "realistic", JSON.stringify(e.comparable));
-  const slow = measuredBook().map((o) => (o.ambossFee === 500 ? { ...o, filledOrders: 1, createdAt: monthsAgo(3) } : o));
+  const slow = measuredBook().map((o) => (o.ambossFee === 750 ? { ...o, filledOrders: 1, createdAt: monthsAgo(3) } : o));
   assert.equal(assessEligibility(book(slow, { sellerScore: 0 }), { listableSat: 20_000_000, maxChannelSat: 5_000_000 }, NOW).verdict, "possible_but_slow");
 });
 
@@ -508,6 +508,7 @@ test("auto-listing needs selling to be realistic: no offer is created for a node
     const s = sellerSetup(t, { chainBalance: 20_000_000, config: { sellAutoReprice: true } });
     lndEstimatesFee(s.node);
     fillMarket(s.market, () => (realistic ? 30 : 0));
+    marketHistory(t, soldLeases(170, { ratePpm: 3000, baseSat: 568 }, { everyHours: 3 }));
     await s.autopilot.runOnce();
     const creates = s.magma.calls.filter((c) => c.op === "CreateOffer");
     if (!realistic) {
@@ -519,6 +520,9 @@ test("auto-listing needs selling to be realistic: no offer is created for a node
       assert.equal(input.min_block_length, 4320);
       assert.equal(input.fee_rate_cap, 2200);
       assert.equal(input.base_fee_cap, 1);
+      // What it sells before the next run is on record at the price it was created with.
+      const log = (s.autopilot as unknown as { state: { offerPriceLog?: Record<string, { feeRatePpm: number }[]> } }).state.offerPriceLog ?? {};
+      assert.deepEqual(Object.values(log).map((l) => l.map((x) => x.feeRatePpm)), [[Number(input.fee_rate)]]);
     }
   }
 });

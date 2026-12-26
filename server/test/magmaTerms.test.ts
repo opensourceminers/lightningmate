@@ -157,11 +157,11 @@ test("the engine recommends the standard lease and the promise, and says when an
   assert.ok(![...rec.sell.warnings, ...rec.sell.reasons, ...r0.warnings, ...r0.reasons].some((w) => /size, not price/.test(w)));
 });
 
-test("the engine's words on price: an offer above what buyers paid is 'priced above', not 'lower to fill faster'; the per-sale comparison says per sale, in %/yr — never 'APY' or 'list around'", async (t) => {
+test("the engine's words on price: an offer above what leases sell for is said with both prices, not 'lower to fill faster'; the per-sale comparison says per sale, in %/yr — never 'APY' or 'list around'", async (t) => {
   quiet(t);
   const { autopilot, magma, market } = sellerSetup(t, { chainBalance: 5_000_000, config: { sellAutoReprice: true, sellPricingMode: "auto" } });
   for (let i = 0; i < 8; i++) market.addOffer({ totalSats: 2_000_000, minSats: 1_000_000, maxSats: 2_000_000, feeRatePpm: 3000 + i * 300, baseFeeSats: 568, sellerScore: 50 });
-  // Real fills in the offer's band cleared at ~5% a year (~4,100 ppm per 4,320-block lease).
+  // Leases of 30 days sold for 4,110 ppm (~5% a year).
   __setHistoryForTests(
     Array.from({ length: 30 }, (_, i) => ({ at: Date.now() - i * 86_400_000, sizeSat: 1_500_000, blocks: 4320, apr: 0.05, leasePpm: 4110, status: "FINISHED" })),
   );
@@ -171,15 +171,14 @@ test("the engine's words on price: an offer above what buyers paid is 'priced ab
   const r0 = rec.sell.recommendations.find((r) => r.offerId === offer.id)!;
   assert.equal(r0.state, "overpriced");
   const words = [...r0.reasons, ...r0.warnings, ...rec.sell.reasons, ...rec.sell.warnings].join("\n");
-  assert.match(words, /priced above what buyers paid for comparable leases \(\d+ ppm effective vs a recommended \d+\)/);
+  assert.ok(r0.reasons.includes("the market pays about 4110 ppm + 0 sat for a 30-day lease — what other sellers got for 30 30-day leases sold in 30 days, Amboss's own fee not in it"), words);
+  assert.match(words, /dearer than it should be — \d+ ppm effective, lowered to 4028/);
   assert.match(words, /per sale, a lease at this price nets ~[\d.]+%\/yr \(after on-chain costs and the service fee\)/);
   assert.doesNotMatch(words, /fill faster|APY|list around/);
   // The summary under "Priced to beat routing" is per sale — whether orders
   // come is the eligibility check's answer, paired with it on Market → Sell.
   assert.equal(rec.sell.state, "good_to_sell");
   assert.match(rec.sell.reasons[0], /^per sale, a 30-day lease at around \d+ ppm effective beats routing this capital$/);
-  // And Auto does follow the market down — which is why its description no
-  // longer says it "never lowers the price on its own".
   await autopilot.runOnce();
-  assert.ok(offer.feeRatePpm < 20_000, `repriced toward what buyers paid: ${offer.feeRatePpm}`);
+  assert.deepEqual([offer.feeRatePpm, offer.baseFeeSats], [4028, 0]);
 });

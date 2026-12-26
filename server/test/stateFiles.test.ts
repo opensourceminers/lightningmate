@@ -100,7 +100,7 @@ function heldOrderAfter(t: AfterHook, damage: (file: string) => void) {
       node.lnd,
       new SettingsStore(dir),
       () => ({ maxChannelSats: 5_000_000, reserveSats: 50_000, maxDeploySats: 20_000_000 }),
-      () => ({ sellPricingMode: "balanced", adaptiveLevel: 0.5 }),
+      () => ({ sellPricingMode: "balanced" }),
       () => "",
       new EarningsLog(dir),
       new ServiceFeeLedger(dir, null),
