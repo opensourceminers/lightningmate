@@ -408,7 +408,15 @@ export const OFFLINE_ALERT_HOURS = 7 * 24;
  *  reaction to ~18.6M sat in nine dead channels was a row in a list nobody
  *  was told about). */
 export function deadCapitalAlerts(
-  candidates: readonly { flow60dSats: number; capitalFreedSats: number; offline: { long?: boolean } | null; reasons: readonly string[] }[] | null,
+  candidates:
+    | readonly {
+        flow60dSats: number;
+        capitalFreedSats: number;
+        offline: { long?: boolean } | null;
+        reasons: readonly string[];
+        resale?: { netSats: number; leaseDays: number } | null;
+      }[]
+    | null,
 ): Alert[] {
   if (!candidates) return [];
   // Routed nothing either way: a channel whose peer pushes payments into the
@@ -418,11 +426,17 @@ export function deadCapitalAlerts(
   const dead = candidates.filter((c) => c.flow60dSats === 0 && !c.offline?.long && c.capitalFreedSats > 0 && !c.reasons.some((r) => /history couldn't be read/.test(r)));
   if (dead.length === 0) return [];
   const sats = dead.reduce((s, c) => s + c.capitalFreedSats, 0);
+  // What they could earn instead, where this node sells: the whole point of
+  // telling the operator (2026-12-26: ~20M idle, ~47,000 sat a lease unsold).
+  const resale = dead.reduce((s, c) => s + (c.resale?.netSats ?? 0), 0);
+  const days = dead.find((c) => c.resale)?.resale?.leaseDays;
+  const sold = resale > 0 && days ? `Closed and sold on Magma, they would bring about ${resale.toLocaleString("en-US")} sat per ${days}-day lease at the market price, after all costs — each time buyers take them. ` : "";
   return [
     {
       level: "info",
       message:
         `${dead.length} channel${dead.length === 1 ? " has" : "s have"} routed nothing in 60 days — ${sats.toLocaleString("en-US")} sat of yours earn nothing there. ` +
+        sold +
         "Channels → Channels to close lists them with what a close frees and costs. LightningMate doesn't close channels by itself.",
     },
   ];

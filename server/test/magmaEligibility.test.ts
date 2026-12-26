@@ -212,7 +212,8 @@ async function deferralSetup(t: Parameters<typeof sellerSetup>[0], fills: (score
   (s.autopilot as unknown as AutopilotSeams).channelSuggestions = async () => ({ suggestions: [suggestion] });
   (s.autopilot as unknown as AutopilotSeams).openFeeRate = async () => 2; // LND's economy estimate (the fake has none)
   s.node.peers.push(suggestion.pubkey); // connected: the open itself is what is tested
-  s.autopilot.setConfig({ channelEnabled: true, channelSizeSats: 1_000_000 });
+  // (Auto-relist on: the offer takes whatever is listed for it.)
+  s.autopilot.setConfig({ channelEnabled: true, channelSizeSats: 1_000_000, sellAutoRelist: true });
   return s;
 }
 
@@ -290,6 +291,173 @@ test("D10: no deferral without an offer of this node listed — selling realisti
   const run = await s.autopilot.runOnce();
   assert.equal(run.channels[0]?.ok, true, JSON.stringify(run.channels));
   assert.equal(s.node.callsTo("default.openChannel").length, 1);
+});
+
+/** The coins gone (all leased), a run, and the coins back: the offer is paused
+ *  by the autopilot as the next run begins. */
+async function soldOutThenBack(s: Awaited<ReturnType<typeof deferralSetup>>, backSat: number) {
+  const [offer] = [...s.magma.offers.values()];
+  s.node.chainBalance = 300_000;
+  await s.autopilot.runOnce();
+  assert.equal(offer.status, "DISABLED");
+  assert.ok(s.autopilot.offerControls()[offer.id]?.autoDisabledAt, "paused by the autopilot: nothing to sell");
+  assert.equal(s.node.callsTo("default.openChannel").length, 0);
+  s.node.chainBalance = backSat;
+  return offer;
+}
+
+// 2026-12-26: the channel stage ran before the offers' upkeep. When leases
+// ended and their coins came back, the offer was still paused as "sold out",
+// nothing was held, and a routing open took what it lists again minutes later.
+test("D10: an offer the autopilot paused for lack of coins holds them when they come back — no routing open takes them, and the same run lists it again", async (t) => {
+  quiet(t);
+  const s = await deferralSetup(t, sellsWell);
+  const offer = await soldOutThenBack(s, 8_000_000);
+  const run = await s.autopilot.runOnce();
+  assert.deepEqual(run.channels, []);
+  assert.equal(s.node.callsTo("default.openChannel").length, 0);
+  assert.match(
+    s.autopilot.getState().decisions.channels?.text ?? "",
+    /^deferred: 7,9\d0,000 sat held for Magma — what your offer can list \(spendable, within your deploy cap\): selling there/,
+  );
+  assert.equal(offer.status, "ENABLED", "listed again in the same run");
+});
+
+test("D10: … also while Amboss's public book can't be read (the safe side) — but an offer the operator disabled holds nothing, whatever paused it before", async (t) => {
+  quiet(t);
+  t.after(() => __resetEligibilityCache());
+  const blind = await deferralSetup(t, sellsWell);
+  await soldOutThenBack(blind, 8_000_000);
+  __resetEligibilityCache();
+  blind.market.behaviour = "throw";
+  // (The sold-out run made no comparison: none is kept as "nothing to hold".)
+  assert.deepEqual((await blind.autopilot.runOnce()).channels, []);
+  assert.match(blind.autopilot.getState().decisions.channels?.text ?? "", /^deferred: 7,9\d0,000 sat held for Magma — what your offer can list, on the safe side: /);
+
+  __resetEligibilityCache();
+  const byHand = await deferralSetup(t, sellsWell);
+  const offer = await soldOutThenBack(byHand, 8_000_000);
+  (byHand.autopilot as unknown as { state: { offerControl: Record<string, unknown> } }).state.offerControl = { [offer.id]: { disabledByHandAt: new Date().toISOString() } };
+  const run = await byHand.autopilot.runOnce();
+  assert.equal(run.channels[0]?.ok, true, JSON.stringify(run.channels));
+  assert.doesNotMatch(byHand.autopilot.getState().decisions.channels?.text ?? "", /held for Magma/);
+  assert.equal(offer.status, "DISABLED");
+});
+
+test("D10: … and while Amboss doesn't answer the offers' upkeep, one it paused for lack of coins still holds them — for a day at most", async (t) => {
+  quiet(t);
+  const s = await deferralSetup(t, sellsWell);
+  await soldOutThenBack(s, 8_000_000);
+  (s.autopilot as unknown as { runSell: () => Promise<never> }).runSell = async () => {
+    throw new Error("Amboss did not answer");
+  };
+  assert.deepEqual((await s.autopilot.runOnce()).channels, []);
+  assert.match(s.autopilot.getState().decisions.channels?.text ?? "", /^deferred: 7,9\d0,000 sat held for Magma — what your offer can list once Amboss answers \(spendable, within your deploy cap\): /);
+  const sync = (s.autopilot as unknown as { state: { offerSync: { at: string } } }).state.offerSync;
+  sync.at = new Date(Date.now() - 25 * 3_600_000).toISOString();
+  assert.equal((await s.autopilot.runOnce()).channels[0]?.ok, true);
+  assert.doesNotMatch(s.autopilot.getState().decisions.channels?.text ?? "", /held for Magma/);
+});
+
+test("D10: an offer the upkeep leaves off the market holds nothing back — its smallest channel over the max channel size, or its lease one the engine doesn't price", async (t) => {
+  quiet(t);
+  // 20M on chain, no channel over 2M sold, and the offer sells none under 3M:
+  // held for good, for an offer that is never listed (review, 2026-12-26).
+  const big = await deferralSetup(t, sellsWell);
+  const [offer] = [...big.magma.offers.values()];
+  offer.minSats = 3_000_000;
+  big.autopilot.setConfig({ sellAutoSize: false, sellAutoReprice: false, sellMaxChannelSats: 2_000_000 });
+  assert.equal((await big.autopilot.runOnce()).channels[0]?.ok, true);
+  assert.equal(offer.status, "DISABLED");
+  assert.doesNotMatch(big.autopilot.getState().decisions.channels?.text ?? "", /held for Magma/);
+
+  const odd = await deferralSetup(t, sellsWell);
+  const [lease] = [...odd.magma.offers.values()];
+  lease.minBlockLength = 5_000;
+  odd.autopilot.setConfig({ sellAutoSize: false, sellAutoReprice: true });
+  await soldOutThenBack(odd, 8_000_000);
+  assert.equal((await odd.autopilot.runOnce()).channels[0]?.ok, true);
+  assert.equal(lease.status, "DISABLED");
+  assert.doesNotMatch(odd.autopilot.getState().decisions.channels?.text ?? "", /held for Magma/);
+});
+
+test("D10: selling switched on again — the run that lists the offer holds its coins, and a routing open that takes some has the listing checked again", async (t) => {
+  quiet(t);
+  const s = await deferralSetup(t, sellsWell);
+  const [offer] = [...s.magma.offers.values()];
+  s.autopilot.setConfig({ channelEnabled: false });
+  offer.status = "DISABLED";
+  s.autopilot.offerStatusSetByHand(offer.id, "DISABLED");
+  await s.autopilot.runOnce();
+  s.autopilot.setConfig({ sellEnabled: false });
+  await s.autopilot.runOnce();
+  s.autopilot.setConfig({ sellEnabled: true, channelEnabled: true });
+  assert.deepEqual((await s.autopilot.runOnce()).channels, []);
+  assert.equal(offer.status, "ENABLED");
+  assert.match(s.autopilot.getState().decisions.channels?.text ?? "", /^deferred: 19,\d{3},000 sat held for Magma/);
+
+  // Offers like it don't sell: nothing is held, the open goes out — and what
+  // the offer lists is checked against the coins that are left.
+  const slow = await deferralSetup(t, () => 0);
+  let asked = 0;
+  t.mock.method(slow.autopilot, "recheckOfferCapital", () => void asked++);
+  assert.equal((await slow.autopilot.runOnce()).channels[0]?.ok, true);
+  assert.equal(asked, 1);
+});
+
+test("a sold-out offer is judged by the minimum it would be listed with: raised at 30 sat/vB, it comes down at 2 and the offer sells the 2.8M that came back", async (t) => {
+  quiet(t);
+  const s = await deferralSetup(t, sellsWell);
+  const [offer] = [...s.magma.offers.values()];
+  s.autopilot.setConfig({ sellAutoSize: true, sellAutoReprice: true, channelEnabled: false });
+  lndEstimatesFee(s.node, 30);
+  (s.autopilot as unknown as { saleFloor: unknown }).saleFloor = null;
+  await s.autopilot.runOnce();
+  assert.ok(offer.minSats > 2_800_000, String(offer.minSats));
+  await soldOutThenBack(s, 2_800_000);
+  lndEstimatesFee(s.node, 2);
+  (s.autopilot as unknown as { saleFloor: unknown }).saleFloor = null;
+  (s.autopilot as unknown as { offerFloorRaisedAt: Map<string, number> }).offerFloorRaisedAt.clear(); // (raised hours ago)
+  await s.autopilot.runOnce();
+  assert.equal(offer.status, "ENABLED", s.autopilot.getState().decisions.magma?.text);
+  assert.ok(offer.minSats < 1_000_000, String(offer.minSats));
+  assert.ok(offer.maxSats <= 2_800_000 && offer.totalSats <= 2_800_000, `${offer.maxSats} of ${offer.totalSats}`);
+});
+
+test("D10: with auto-relist off nothing is listed again — only what the offer still has for sale is held, and nothing once it is sold out", async (t) => {
+  quiet(t);
+  // 5M for sale, 20M on chain. Before: all 20M held, for an offer that takes 5M.
+  const some = await deferralSetup(t, sellsWell);
+  some.autopilot.setConfig({ sellAutoRelist: false });
+  assert.equal((await some.autopilot.runOnce()).channels[0]?.ok, true);
+  assert.match(
+    some.autopilot.getState().decisions.channels?.text ?? "",
+    /^opened 1,000,000 sat to .* · 5,000,000 sat held for Magma — what your offer still has for sale \(nothing more is listed by itself\): .*; 13,9\d\d,\d{3} sat left for routing opens$/,
+  );
+  // Sold out: before, every coin was held for good — it sells nothing more.
+  const none = await deferralSetup(t, sellsWell);
+  none.autopilot.setConfig({ sellAutoRelist: false });
+  const [offer] = [...none.magma.offers.values()];
+  offer.lockedSats = offer.totalSats;
+  none.autopilot.setConfig({ channelEnabled: false });
+  await none.autopilot.runOnce(); // the upkeep sees it sold out
+  none.autopilot.setConfig({ channelEnabled: true });
+  assert.equal((await none.autopilot.runOnce()).channels[0]?.ok, true);
+  assert.doesNotMatch(none.autopilot.getState().decisions.channels?.text ?? "", /held for Magma/);
+});
+
+test("D10: the same coins are sold at most once per lease — little to sell doesn't make the lease income a sat can expect any higher", async (t) => {
+  quiet(t);
+  // 2M of room: ~42 fills a year of 2M each would need the same coins 42
+  // times; a 30-day lease lets them go 12 times.
+  const s = await deferralSetup(t, sellsWell);
+  s.autopilot.setConfig({ sellMaxDeploySats: 2_000_000 });
+  await s.autopilot.runOnce();
+  const text = s.autopilot.getState().decisions.channels?.text ?? "";
+  const m = /~(\d+) ppm\/yr: offers like yours fill ~[\d.]+ times a year, these coins at most ~12\.2 times: a lease keeps them 30 days\)/.exec(text);
+  assert.ok(m, text);
+  // 4,110 ppm a lease, less the service fee and the on-chain costs, 12 times.
+  assert.ok(Number(m[1]) > 30_000 && Number(m[1]) <= Math.round(4_110 * (365 / 30)), text);
 });
 
 test("D10: a node without a month of routing history always opens its first channels — selling realistic and listed, but no channel older than 4,320 blocks", async (t) => {
@@ -463,7 +631,7 @@ test("D10: when Amboss's public book can't be read — right after a restart, it
   assert.deepEqual(run.channels, []);
   assert.match(
     again.getState().decisions.channels?.text ?? "",
-    /^deferred: [\d,]+ sat held for Magma — what your listed offer can list, on the safe side: the selling check has no answer \(.*\), and its last comparison \(\d{4}-\d\d-\d\d \d\d:\d\d UTC\) is over a day old — /,
+    /^deferred: [\d,]+ sat held for Magma — what your offer can list, on the safe side: the selling check has no answer \(.*\), and its last comparison \(\d{4}-\d\d-\d\d \d\d:\d\d UTC\) is over a day old — /,
   );
 });
 
@@ -478,7 +646,7 @@ test("D10/N1: no comparison on record (or a damaged one) and Amboss's public boo
   assert.deepEqual(run.channels, []);
   assert.match(
     s.autopilot.getState().decisions.channels?.text ?? "",
-    /^deferred: [\d,]+ sat held for Magma — what your listed offer can list, on the safe side: the selling check has no answer \(.*\), and there is no earlier comparison — /,
+    /^deferred: [\d,]+ sat held for Magma — what your offer can list, on the safe side: the selling check has no answer \(.*\), and there is no earlier comparison — /,
   );
 });
 
@@ -561,4 +729,53 @@ test("N3: the last comparison, reused while Amboss's book can't be read, holds n
     again.getState().decisions.channels?.text ?? "",
     /^opened 1,000,000 sat to .* · 1,000,000 sat held for Magma — what your offer can list now, of the [\d,]+ sat the comparison of \d{4}-\d\d-\d\d \d\d:\d\d UTC held \(the selling check has no answer \(.*\)\); [\d,]+ sat left for routing opens$/,
   );
+});
+
+test("closeResale: what freed coins would bring is told only where this node sells and offers like its own do — also with every coin leased, and never past the deploy cap", async (t) => {
+  quiet(t);
+  const s = await deferralSetup(t, sellsWell);
+  const r = await s.autopilot.closeResale();
+  assert.ok(r);
+  assert.equal(r.leaseDays, 30);
+  assert.equal(r.maxChannelSat, 10_000_000);
+  // 3M at 4,110 ppm is 12,330 sat, less the service fee and the sale's open and close.
+  const net = r.netSat(3_000_000);
+  assert.ok(net > 10_000 && net < 12_330, String(net));
+  // Every coin leased: the freed ones are what there would be to sell.
+  s.node.chainBalance = 60_000;
+  assert.ok(await s.autopilot.closeResale());
+  s.autopilot.setConfig({ sellMaxDeploySats: 0 });
+  assert.equal(await s.autopilot.closeResale(), null, "the cap reached");
+  s.autopilot.setConfig({ sellMaxDeploySats: 50_000_000, sellEnabled: false });
+  assert.equal(await s.autopilot.closeResale(), null, "selling off");
+  s.autopilot.setConfig({ sellEnabled: true });
+  assert.ok(await s.autopilot.closeResale());
+  const [offer] = [...s.magma.offers.values()];
+  offer.status = "DISABLED";
+  s.autopilot.offerStatusSetByHand(offer.id, "DISABLED");
+  s.autopilot.setConfig({ channelEnabled: false });
+  await s.autopilot.runOnce();
+  assert.equal(await s.autopilot.closeResale(), null, "its only offer taken off by the operator");
+
+  const slow = await deferralSetup(t, () => 0);
+  assert.equal(await slow.autopilot.closeResale(), null, "offers like this node's don't sell");
+});
+
+test("closeResale: the room is what the deploy cap leaves beside the wallet's own coins to sell — and unknown, not empty, until Amboss has listed what is sold", async (t) => {
+  quiet(t);
+  const s = await deferralSetup(t, sellsWell);
+  // 20M on chain fill a 10M cap already: a close would sell nothing more.
+  s.autopilot.setConfig({ sellMaxDeploySats: 10_000_000, sellMaxChannelSats: 5_000_000 });
+  assert.equal(await s.autopilot.closeResale(), null);
+  s.node.chainBalance = 4_000_000;
+  const { listableSat } = await s.autopilot.sellCapital();
+  const r = await s.autopilot.closeResale();
+  assert.equal(r?.roomSat, 10_000_000 - listableSat);
+  assert.equal(r?.maxChannelSat, 5_000_000);
+  // 10M leased out, and a restart: the ledger starts at 0 sold.
+  for (let i = 0; i < 4; i++) s.magma.addSale({ buyerPubkey: "02" + "ab".repeat(32), sizeSats: 2_500_000, status: "VALID_CHANNEL_OPENING", channelId: `86000${i}x1x0`, timeout: null });
+  const again = s.restart();
+  assert.equal(again.capital.deployedSat(), 0);
+  assert.equal(await again.closeResale(), null);
+  assert.equal(again.capital.deployedSat(), 10_000_000);
 });

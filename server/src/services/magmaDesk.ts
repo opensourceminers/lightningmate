@@ -5422,6 +5422,12 @@ export class MagmaDesk {
     return this.lastListingUsable() ? { ...this.deployed.afterLease } : { channels: 0, sats: 0 };
   }
 
+  /** What is sold is known (Amboss listed it, recently enough to decide on):
+   *  not so right after a start, when deployedSat() is still 0. */
+  deployedKnown(): boolean {
+    return this.lastListingUsable();
+  }
+
   /** The last good listing of sold capital is recent enough to decide on. */
   private lastListingUsable(): boolean {
     return this.deployed.at > 0 && Date.now() - this.deployed.at < DEPLOYED_FALLBACK_MS;

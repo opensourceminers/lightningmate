@@ -664,3 +664,34 @@ test("a forwarding history read cut short lists no channel as dead — only a pe
   const refilled = rankCloseCandidates(input([idle, away], { offline, flowKnown: false, rebalanceRecords: [refill] })).candidates.find((c) => c.channelId === away.id)!;
   assert.ok(!refilled.reasons.some((r) => /Negative P&L/.test(r)), refilled.reasons.join(" | "));
 });
+
+test("what the freed coins would bring sold on Magma: per channel after this close, best candidate first, never beyond the deploy cap's room — and nothing where this node doesn't sell", () => {
+  const chans = [chan(1, { capacity: 5_000_000, localBalance: 5_000_000 }), chan(2, { capacity: 4_000_000, localBalance: 4_000_000 }), chan(3, { capacity: 300_000, localBalance: 300_000 }), chan(4, { capacity: 240_000, localBalance: 240_000 })];
+  // 3,000 ppm a lease, 1,000 sat for the sale's own open and close.
+  const resale = (roomSat: number, maxChannelSat = 10_000_000) => ({ roomSat, maxChannelSat, minChannelSat: 250_000, leaseDays: 30, netSat: (size: number) => (size < 250_000 ? 9_999 : size * 0.003 - 1_000) });
+  const of = (r: ReturnType<typeof rankCloseCandidates>) => Object.fromEntries(r.candidates.map((c) => [c.alias, c.resale]));
+
+  const all = rankCloseCandidates(input(chans, { resale: resale(50_000_000) }));
+  assert.deepEqual(of(all), {
+    "peer-1": { sizeSats: 4_999_500, netSats: 13_498, leaseDays: 30 },
+    "peer-2": { sizeSats: 3_999_500, netSats: 10_498, leaseDays: 30 },
+    // 300k sold brings less than it costs, 240k is under the smallest channel sold: no figure.
+    "peer-3": null,
+    "peer-4": null,
+  });
+  const said = all.candidates.find((c) => c.alias === "peer-1")?.reasons.at(-1) ?? "";
+  assert.match(said, /^Sold on Magma instead, 5,000k of it would bring ~13,498 sat per 30-day lease at the market price \(.*\) — each time a buyer takes it\.$/);
+
+  // 6M of room: the first takes 5M, the second only what is left.
+  const capped = rankCloseCandidates(input(chans, { resale: resale(6_000_000) }));
+  assert.equal(capped.candidates.reduce((n, c) => n + (c.resale?.sizeSats ?? 0), 0), 6_000_000);
+  // No channel larger than the operator sells.
+  assert.equal(of(rankCloseCandidates(input(chans, { resale: resale(50_000_000, 2_000_000) })))["peer-1"]?.sizeSats, 2_000_000);
+
+  for (const none of [undefined, null, resale(0)]) {
+    const r = rankCloseCandidates(input(chans, { resale: none }));
+    assert.ok(r.candidates.length > 0 && r.candidates.every((c) => c.resale === null && !c.reasons.some((x) => /Magma/.test(x))));
+  }
+  // It changes nothing about which channels are listed, or in what order.
+  assert.deepEqual(all.candidates.map((c) => [c.alias, c.closeScore]), rankCloseCandidates(input(chans)).candidates.map((c) => [c.alias, c.closeScore]));
+});

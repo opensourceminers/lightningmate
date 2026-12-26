@@ -63,6 +63,7 @@ export function CloseCandidatesPanel() {
     });
 
   const rows = data?.candidates ?? [];
+  const resaleSats = rows.reduce((s, c) => s + (c.resale?.netSats ?? 0), 0);
   // Only where this node can realistically sell on Magma (D8) — and never
   // for more than the deploy cap still lets it sell: less what is deployed
   // and what accepted orders hold, as the offer upkeep counts it (final
@@ -86,6 +87,7 @@ export function CloseCandidatesPanel() {
         Channels that earn too little to keep. Closing one is yours to do: LightningMate never closes a channel by itself
         (only a sold channel after its lease, when Auto-close is on).
         {canWrite ? null : <> Closing is <strong>disabled</strong> (read-only).</>}
+        {resaleSats > 0 ? <> Sold on Magma, the coins they free would bring about <strong>{resaleSats.toLocaleString("en-US")} sat</strong> per 30-day lease, after all costs — each time buyers take them.</> : null}
         <InfoTip label="How channels are judged">
           Judged on real flow, P&amp;L, weak-peer signals and how much unique reach they actually add. Honest about what a close{" "}
           <strong>frees</strong>: you only ever reclaim your local balance, and a channel the peer opened to you gives up free inbound.
@@ -129,6 +131,7 @@ export function CloseCandidatesPanel() {
                       <div className="sug-badges">
                         <span className="sug-badge">{c.weOpened ? "you funded" : "peer-opened"}</span>
                         {c.opportunityCandidates.length ? <span className="sug-badge swap">⇄ swap</span> : null}
+                        {c.resale ? <span className="sug-badge">~{satsCompact(c.resale.netSats)} per lease if sold</span> : null}
                         {c.warnings.length ? <span className="sug-badge warn">⚠ {c.warnings.length}</span> : null}
                       </div>
                       <div className="muted reason" title={c.reasons[0]}>{c.reasons[0]?.split(" — ")[0]}</div>

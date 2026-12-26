@@ -941,6 +941,8 @@ export function createApiRouter(
       uptime: autopilot.uptime,
       // Only opens the channel autopilot would make (its rules, LN+).
       opportunity: () => autopilot.swapTargets(),
+      // What the freed coins would bring sold, where this node sells.
+      resale: () => autopilot.closeResale(),
     });
     closeView = { at: Date.now(), candidates: report.candidates };
     return report;
@@ -956,7 +958,10 @@ export function createApiRouter(
         })
         .finally(() => (closeViewRefresh = null));
     }
-    return deadCapitalAlerts(closeView?.candidates ?? null);
+    // (What the coins would bring sold is said while this node sells: the
+    // list may be hours old, the switch is now.)
+    const selling = autopilot.getState().config.sellEnabled;
+    return deadCapitalAlerts(closeView ? closeView.candidates.map((c) => (selling ? c : { ...c, resale: null })) : null);
   };
 
   // Alerts: damaged/unsaveable state files and service-fee problems (these

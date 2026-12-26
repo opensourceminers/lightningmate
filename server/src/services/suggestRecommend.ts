@@ -964,6 +964,11 @@ export interface CloseSuggestion {
   uniqueReachLost: number;
   feeV2State: FeeRecState;
   opportunityCandidates: { alias: string; score: number; sizeSats: number }[];
+  /** What the coins a close frees would bring sold on Magma, one lease long —
+   *  only where this node sells and offers like its own do (CloseResale).
+   *  Null: not there, no room under the deploy cap, or too little for
+   *  a sale, or one that pays for its on-chain costs. */
+  resale: { sizeSats: number; netSats: number; leaseDays: number } | null;
   /** The peer is away: since when, and whether that counts toward a close
    *  (null: online). A short outage is shown, never scored. */
   offline: OfflineInfo | null;
@@ -1013,6 +1018,20 @@ export interface CloseV2Report {
   totalCapitalFreedSats: number;
 }
 
+/** What selling the freed coins on Magma would bring (Autopilot.closeResale). */
+export interface CloseResale {
+  /** What the deploy cap still lets Magma sell, and the largest and the
+   *  smallest channel an offer sells. */
+  roomSat: number;
+  maxChannelSat: number;
+  minChannelSat: number;
+  leaseDays: number;
+  /** One sale of a channel this size at the market's price, after the service
+   *  fee and its own open and close (sat) — the first close, the one that
+   *  frees the coins, is taken off by the list. */
+  netSat: (sizeSat: number) => number;
+}
+
 /** What the close list needs beyond LND (the API route passes it). */
 export interface CloseContext {
   /** Where leases come from (the capital and purchase ledgers). */
@@ -1023,6 +1042,9 @@ export interface CloseContext {
    *  autopilot would make (its peer rules, LN+ included — swapTargets).
    *  Without it: the top suggestions as ranked (no LN+, no skip rules). */
   opportunity?: () => Promise<{ alias: string; score: number; sizeSats: number }[]>;
+  /** What the freed coins would bring sold on Magma (null: this node doesn't
+   *  sell there, or can't realistically). */
+  resale?: () => Promise<CloseResale | null>;
 }
 
 /** Everything the close ranking works from — no I/O (rankCloseCandidates). */
@@ -1035,6 +1057,7 @@ export interface CloseInput {
   /** Per channel: the 2-hop nodes only its peer reaches. */
   uniqueReachByChan: ReadonlyMap<string, number>;
   opportunity: { alias: string; score: number; sizeSats: number }[];
+  resale?: CloseResale | null;
   closeCostSat: number;
   rebalanceRecords: RebalanceRecord[];
   channelOverrides: OverrideMap;
@@ -1343,6 +1366,7 @@ export function rankCloseCandidates(input: CloseInput): CloseV2Report {
       feeV2State: feeState,
       // Only dangle redeploy candidates when a close actually frees usable capital.
       opportunityCandidates: capitalFreed >= 500_000 ? input.opportunity : [],
+      resale: null,
       offline: away,
       lease,
       csvDelayBlocks: c.csvDelayBlocks ?? null,
@@ -1355,6 +1379,20 @@ export function rankCloseCandidates(input: CloseInput): CloseV2Report {
   // Highest close score first. (Before: "offline first" — a peer away for a
   // moment led the list.)
   candidates.sort((a, b) => b.closeScore - a.closeScore);
+  // What each would bring sold, best candidate first, within what the deploy
+  // cap still lets Magma sell: the sum over the list is never more than that.
+  let room = input.resale?.roomSat ?? 0;
+  for (const c of candidates) {
+    if (!input.resale || room <= 0) break;
+    const sizeSats = Math.floor(Math.min(c.capitalFreedSats - closeCostSat, input.resale.maxChannelSat, room));
+    const netSats = sizeSats >= input.resale.minChannelSat ? Math.floor(input.resale.netSat(sizeSats) - closeCostSat) : 0;
+    if (netSats <= 0) continue;
+    room -= sizeSats;
+    c.resale = { sizeSats, netSats, leaseDays: input.resale.leaseDays };
+    c.reasons.push(
+      `Sold on Magma instead, ${kSep(sizeSats)} of it would bring ~${netSats.toLocaleString("en-US")} sat per ${input.resale.leaseDays}-day lease at the market price (after this close, the sale's on-chain costs and the service fee) — each time a buyer takes it.`,
+    );
+  }
   // Leases first among the protected: the ones a close would break.
   protectedList.sort((a, b) => Number(!!b.lease) - Number(!!a.lease));
   const totalCapitalFreedSats = candidates.reduce((s, c) => s + c.capitalFreedSats, 0);
@@ -1394,7 +1432,7 @@ export async function getCloseSuggestionsV2(
   channelOverrides: OverrideMap = {},
   ctx: CloseContext = {},
 ): Promise<CloseV2Report> {
-  const [channels, ownKey, graph, flow60, feeRep, opportunity, oc, height] = await Promise.all([
+  const [channels, ownKey, graph, flow60, feeRep, opportunity, resale, oc, height] = await Promise.all([
     getChannelsView(lnd),
     getOwnPubkey(lnd),
     buildGraphCache(lnd),
@@ -1407,6 +1445,7 @@ export async function getCloseSuggestionsV2(
       ? ctx.opportunity()
       : getChannelSuggestionsV2(lnd).then((r) => r.suggestions.slice(0, 3).map((s) => ({ alias: s.alias, score: s.score, sizeSats: s.recommendedSizeSats })))
     ).catch(() => [] as { alias: string; score: number; sizeSats: number }[]),
+    ctx.resale ? ctx.resale().catch(() => null) : null,
     onchainCosts(lnd),
     getWalletInfo({ lnd })
       .then((w) => w.current_block_height)
@@ -1424,6 +1463,7 @@ export async function getCloseSuggestionsV2(
     flow60ById: new Map((flow60?.perChannel ?? []).map((f) => [f.channelId, f])),
     uniqueReachByChan: new Map(channels.map((c) => [c.id, uniqueReachOf(c.peerPubkey)])),
     opportunity: opportunity.slice(0, 3),
+    resale,
     closeCostSat: oc.closeCostSat,
     rebalanceRecords,
     channelOverrides,

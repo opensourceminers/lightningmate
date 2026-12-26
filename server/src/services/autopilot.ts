@@ -18,6 +18,7 @@ import { NO_EXTRA_TERMS, createOffer, getMyOffer, getMyOffers, termsOf, toggleOf
 import { MagmaDesk, afterLeaseNote, deadlineWords, type MagmaSellAction, type SellActionKind } from "./magmaDesk.js";
 import { CapitalLedger, OnchainMutex, channelsWith, listableSat, spendableOnchain, type Spendable } from "./capital.js";
 import {
+  DEFAULT_LEASE_BLOCKS,
   ambossFeeOf,
   clearingAt,
   initMagmaHistory,
@@ -28,7 +29,7 @@ import {
   standardLeaseBlocks,
 } from "./magmaHistory.js";
 import { linePpmAt, lookedAt, searchToKeep, shareOfMarket, type PriceSearch, type PriceSpan, type PricingMode } from "./magmaPricing.js";
-import { assessEligibility, cachedPublicBook, publicBook, publicBookFailure, type Eligibility } from "./magmaEligibility.js";
+import { assessEligibility, cachedPublicBook, publicBook, publicBookFailure, type Eligibility, type PublicBook } from "./magmaEligibility.js";
 import type { LeaseBenchmark } from "./dashboard.js";
 import { MagmaPurchases, type MagmaPurchase, type PaymentReport } from "./magmaPurchases.js";
 import { ChannelUptime } from "./channelUptime.js";
@@ -42,7 +43,7 @@ import { errorText } from "./errorText.js";
 import { logLine } from "./log.js";
 import { getOwnPubkey } from "./node.js";
 import { torVia } from "./http.js";
-import { getChannelSuggestionsV2, type SuggestionV2 } from "./suggestRecommend.js";
+import { getChannelSuggestionsV2, type CloseResale, type SuggestionV2 } from "./suggestRecommend.js";
 import {
   AUTO_SIZE_MIN_SATS,
   MAX_CAPITAL_SHARE_PER_OPEN,
@@ -77,6 +78,7 @@ import {
   saleCostFloorSats,
   type MagmaV2Report,
   type MagmaSellRecommendation,
+  SMALLEST_ORDER_SAT,
 } from "./magmaRecommend.js";
 import { onchainCosts } from "./nodeEconomics.js";
 import { getFeeElasticity } from "./outcomes.js";
@@ -4321,6 +4323,9 @@ export class Autopilot {
       }
       tries += 1;
       const res = await this.openTo(writeLnd, s, plan.sizeSats, rate, hold.heldSat);
+      // Its coins are gone (or may be): what the offers list is checked again,
+      // as after an open by hand — this run's upkeep came before it.
+      if (res.kind === "opened" || (res.kind === "refused" && !res.preBroadcast)) this.recheckOfferCapital();
       if (res.kind === "opened") {
         delete this.state.peerOpenFailures?.[s.pubkey];
         this.channelLast.delete(s.pubkey);
@@ -5400,8 +5405,15 @@ export class Autopilot {
     }
     this.rememberPrice(off);
     let control = this.settleStatusRecords(off, readAt);
-    const sellableNow = ctx.maxOrder(off.minSizeSats);
-    const fundable = sellableNow >= Math.max(1, off.minSizeSats);
+    // One that is off the market is judged by the minimum it would be listed
+    // with (auto-size; termsBeforeListing writes it first). Before, a minimum
+    // raised in a week of high on-chain fees kept a sold-out offer paused for
+    // good: 2.8M came back at 2 sat/vB, and it waited for the 3.03M one
+    // channel had to have at 30 (2026-12-26).
+    const resized = off.status === "ENABLED" || control.manual || ctx.ordersPending > 0 ? null : ctx.reshape(off);
+    const smallest = Math.min(off.minSizeSats, resized?.minSizeSats ?? off.minSizeSats);
+    const sellableNow = ctx.maxOrder(smallest);
+    const fundable = sellableNow >= Math.max(1, smallest);
     const lackOfCapital = () =>
       `disabled by the autopilot for lack of capital: its smallest channel (${fmtSat(off.minSizeSats)} sat) can't be funded — ` +
       `${fmtSat(sellableNow)} sat sellable after the reserve, promised orders and the deploy cap; it is listed again once it can be` +
@@ -6682,7 +6694,7 @@ export class Autopilot {
    * (D10, a3-channels; 2026-10-25), with the note that says why — nothing
    * when any of these fails:
    *  - Magma can take it: a key Amboss accepts, and an offer of this node
-   *    listed (enabled) as of the last upkeep;
+   *    listed as of this run's upkeep, which comes first (offersTake);
    *  - selling is better than "not realistic" (the eligibility check, D8);
    *  - the lease income it can expect — offers like this node's fill ~N
    *    times a year (capped by its own offer's record once listed
@@ -6694,10 +6706,10 @@ export class Autopilot {
    *    MEDIAN channel — 0 on a node where most channels route nothing, so any
    *    lease income deferred every open, for good).
    * What is held is only what Magma can list — the deploy cap's headroom
-   * (sellCapital): before, a deferral held the whole wallet (20M on chain
-   * against a 2M cap left ~18M neither routed nor leased); the rest is free
-   * for routing opens. Each comparison is kept (magmaHold): when Amboss's
-   * public book can't be read — it is cached in memory, so right after a
+   * (sellCapital), and no more than the offers take (offersTake): before, a
+   * deferral held the whole wallet (20M on chain against a 2M cap left ~18M
+   * neither routed nor leased); the rest is free for routing opens. Each
+   * comparison is kept (magmaHold): when Amboss's public book can't be read — it is cached in memory, so right after a
    * restart — the last one stands for MAGMA_HOLD_KEEP_MS and the note says
    * so; past that nothing is held. No routing history (no month-old
    * channel) or no clearing price: nothing held — a node can always open its
@@ -6706,8 +6718,7 @@ export class Autopilot {
   private async leaveForMagma(): Promise<{ heldSat: number; text: string | null }> {
     const none = { heldSat: 0, text: null };
     if (!this.amboss.hasKey() || this.amboss.getValidity() === false) return none;
-    const listed = (this.state.offerSync?.offers ?? []).some((e) => e.amboss.status === "ENABLED");
-    if (!listed) return none;
+    if (!this.offersTake(null)) return none;
     const realistic = await this.sellingRealistic();
     const e = realistic.eligibility;
     // No answer from Amboss's public book (unreadable, or nothing to judge
@@ -6718,7 +6729,13 @@ export class Autopilot {
       this.persist(); // the comparison a restart's first runs fall back on
       return hold;
     };
-    if (!realistic.ok || !e.comparable || e.own.listableSat <= 0) return keep(none);
+    if (!realistic.ok || !e.comparable) return keep(none);
+    // Nothing to sell right now is no comparison: kept as one, "0 held" stood
+    // for a day whenever Amboss's book couldn't be read after the coins came
+    // back.
+    const takes = this.offersTake(e.own.listableSat);
+    const heldSat = Math.min(e.own.listableSat, takes?.sat ?? 0);
+    if (!takes || heldSat <= 0) return none;
     const own = await getOwnPubkey(this.readLnd).catch(() => null);
     const book = own ? cachedPublicBook(own)?.book : undefined;
     const mine = book && own ? book.offers.filter((o) => o.sellerPubkey === own) : [];
@@ -6728,11 +6745,15 @@ export class Autopilot {
     const fills = magmaFillsPerYear(comparablePerYear, record);
     const market = marketPrice({ ambossFeePpm: ambossFeeOf(book?.offers) });
     if (!market || fills.perYear <= 0) return keep(none);
-    const fillSize = Math.min(e.own.maxChannelSat || e.own.listableSat, market.medianSizeSat);
+    const fillSize = Math.min(e.own.maxChannelSat || e.own.listableSat, market.medianSizeSat, heldSat);
     const costs = await onchainCosts(this.readLnd);
     const netPerFill = (linePpmAt(market, fillSize) / 1_000_000) * fillSize * (1 - saleFeeConfig().bps / 10_000) - costs.openCostSat - costs.closeCostSat;
     if (netPerFill <= 0) return keep(none);
-    const leasePpmYear = Math.round(((fills.perYear * netPerFill) / e.own.listableSat) * 1_000_000);
+    // The same coins can't be sold more often than leases end: with little to
+    // sell, ~42 fills a year would each need coins that are still leased.
+    const leasesPerYear = (365 * 144) / DEFAULT_LEASE_BLOCKS;
+    const coinsAllow = (heldSat / fillSize) * leasesPerYear;
+    const leasePpmYear = Math.round(((Math.min(fills.perYear, coinsAllow) * netPerFill) / heldSat) * 1_000_000);
     // What a sat of month-old channels earned, capacity-weighted (the payback
     // check's measure; with too little routing to trust it there, the figure
     // as it stands — little routing is what it says).
@@ -6741,7 +6762,6 @@ export class Autopilot {
     const ev = earning.evidence;
     const routing = earning.ppmYear ?? (ev.capacitySat > 0 ? Math.round((ev.earnedSat / ev.capacitySat) * (365 / 30) * 1_000_000) : 0);
     if (leasePpmYear <= routing) return keep(none);
-    const heldSat = e.own.listableSat;
     const ownLine =
       record && fills.ownPerYear !== null && fills.perYear < comparablePerYear
         ? `; yours sold ${record.fills} in ${Math.max(1, Math.round(record.listedDays / 30))} months listed`
@@ -6749,20 +6769,72 @@ export class Autopilot {
     return keep({
       heldSat,
       text:
-        `${fmtSat(heldSat)} sat held for Magma — what your offer can list (spendable, within your deploy cap): selling there is expected to earn more on it ` +
-        `(~${leasePpmYear} ppm/yr: offers like yours fill ~${fills.perYear.toFixed(1)} times a year${ownLine}) than a routing channel ` +
+        `${fmtSat(heldSat)} sat held for Magma — ${takes.what}: selling there is expected to earn more on it ` +
+        `(~${leasePpmYear} ppm/yr: offers like yours fill ~${fills.perYear.toFixed(1)} times a year${ownLine}${
+          coinsAllow < fills.perYear ? `, these coins at most ~${coinsAllow.toFixed(1)} times: a lease keeps them ${Math.round(DEFAULT_LEASE_BLOCKS / 144)} days` : ""
+        }) than a routing channel ` +
         `(~${routing} ppm/yr: what a sat of month-old channels here earned, capacity-weighted${offlineYieldWords(ev) ? ` — ${offlineYieldWords(ev)}` : ""})`,
     });
   }
 
+  /**
+   * What this node's offers can take of the coins Magma may use
+   * (`listableSat`; null: not known yet) — for the channel stage's hold.
+   * Null: no offer sells.
+   *
+   * An offer counts while it is listed. The upkeep comes before the channel
+   * stage, so one whose coins just came back is listed by now, and one it
+   * leaves off the market — below cost, waiting for its lease or price,
+   * disabled by the operator or by Amboss — holds nothing back. Only when
+   * this run's upkeep didn't get through (Amboss not answering) does an offer
+   * it paused for lack of coins count too, for a day at most: it is listed
+   * again as soon as Amboss answers.
+   *
+   * It takes everything while auto-relist tops it up. Without (or with its
+   * terms the operator's) nothing is listed again: only what is still for
+   * sale. Before, a sold-out offer with auto-relist off held every coin back
+   * from routing, for good.
+   */
+  private offersTake(listableSat: number | null): { sat: number; what: string } | null {
+    const cfg = this.state.config;
+    const have = listableSat ?? Number.POSITIVE_INFINITY;
+    const offers = this.state.offerSync?.offers ?? [];
+    const listedAt = Date.parse(this.state.offerSync?.at ?? "");
+    const missed = this.runningSince !== null && listedAt < Date.parse(this.runningSince) && Date.now() - listedAt <= MAGMA_HOLD_KEEP_MS;
+    let sat = 0;
+    let selling = 0;
+    let paused = 0;
+    for (const { offerId, amboss: o } of offers) {
+      const control = this.offerControlOf(offerId);
+      if (o.status !== "ENABLED") {
+        if (!missed || o.status !== "DISABLED" || !control.autoDisabledAt || control.disabledByHandAt || listedForFree(o)) continue;
+        paused += 1;
+      }
+      selling += 1;
+      // No channel under its minimum is sold.
+      if (have < Math.max(1, o.minSizeSats)) continue;
+      if (!control.manual && cfg.sellAutoRelist) sat = Number.POSITIVE_INFINITY;
+      else if (o.availableSats >= o.minSizeSats) sat += o.availableSats;
+    }
+    if (selling === 0) return null;
+    const your = selling === 1 ? "your offer" : "your offers";
+    const what =
+      sat < have
+        ? `what ${your} still ${selling === 1 ? "has" : "have"} for sale (nothing more is listed by itself)`
+        : paused === selling
+          ? `what ${your} can list once Amboss answers (spendable, within your deploy cap)`
+          : `what ${your} can list (spendable, within your deploy cap)`;
+    return { sat, what };
+  }
+
   /** No comparison can be made now (Amboss's public book unreadable, or the
    *  comparison failed): lastMagmaHold, with what the offer can list now
-   *  (`listableSat`, else read here) — while an offer is listed. */
+   *  (`listableSat`, else read here) — while an offer sells (offersTake). */
   private async magmaHoldWithout(why: string, listableSat?: number): Promise<{ heldSat: number; text: string | null }> {
-    const listed = (this.state.offerSync?.offers ?? []).some((e) => e.amboss.status === "ENABLED");
-    if (!listed || !this.amboss.hasKey() || this.amboss.getValidity() === false) return { heldSat: 0, text: null };
+    if (!this.amboss.hasKey() || this.amboss.getValidity() === false || !this.offersTake(null)) return { heldSat: 0, text: null };
     const listable = listableSat ?? (await this.sellCapital({ refreshDeployed: false }).then((c) => c.listableSat, () => null));
-    return this.lastMagmaHold(why, listable);
+    const takes = this.offersTake(listable)?.sat ?? 0;
+    return this.lastMagmaHold(why, listable === null && !Number.isFinite(takes) ? null : Math.min(listable ?? takes, takes));
   }
 
   /**
@@ -6788,7 +6860,7 @@ export class Autopilot {
     }
     const gone = last ? `its last comparison (${asOf}) is over a day old` : "there is no earlier comparison";
     if (listableNow !== null && listableNow > 0) {
-      return { heldSat: listableNow, text: `${fmtSat(listableNow)} sat held for Magma — what your listed offer can list, on the safe side: ${why}, and ${gone}` };
+      return { heldSat: listableNow, text: `${fmtSat(listableNow)} sat held for Magma — what your offer can list, on the safe side: ${why}, and ${gone}` };
     }
     return { heldSat: 0, text: `nothing held for Magma: ${why}, and ${gone}` };
   }
@@ -6809,23 +6881,7 @@ export class Autopilot {
    * short look — BENCHMARK_WAIT_MS — at the fetch it starts.
    */
   async leaseBenchmark(): Promise<LeaseBenchmark> {
-    let e: Eligibility | null = null;
-    let failed = false;
-    let book: NonNullable<ReturnType<typeof cachedPublicBook>>["book"] | null = null;
-    try {
-      const own = await getOwnPubkey(this.readLnd);
-      const cached = cachedPublicBook(own);
-      book = cached?.book ?? null;
-      if (!cached?.fresh) {
-        // Deduplicated with any fetch under way; never rejects.
-        const fetching = publicBook(own).catch(() => null);
-        if (!book) book = await withinMs(fetching, BENCHMARK_WAIT_MS);
-      }
-      failed = !book && publicBookFailure(own) !== null;
-      if (book) e = assessEligibility(book, await this.sellCapital({ refreshDeployed: false }));
-    } catch {
-      e = null; // LND could not say (the rest of the Overview shows that)
-    }
+    const { e, book, failed } = await this.cachedEligibility().catch(() => ({ e: null, book: null, failed: false })); // LND could not say (the rest of the Overview shows that)
     if (!e || e.verdict === "unknown") {
       return {
         status: "unknown",
@@ -6854,6 +6910,70 @@ export class Autopilot {
       sales: clearing.count,
       windowDays: clearing.windowDays,
       text: `Magma leases sell for ~${pct}%/yr to their sellers, before on-chain costs (${clearing.count} sales in ${clearing.windowDays} days)`,
+    };
+  }
+
+  /** Can this node sell on Magma, judged from what is cached (leaseBenchmark):
+   *  no page waits for Amboss. `freed`: judged by what it could list with
+   *  coins freed for all of the deploy cap's room. */
+  private async cachedEligibility(freed?: { roomSat: number }): Promise<{ e: Eligibility | null; book: PublicBook | null; failed: boolean }> {
+    const own = await getOwnPubkey(this.readLnd);
+    const cached = cachedPublicBook(own);
+    let book: PublicBook | null = cached?.book ?? null;
+    if (!cached?.fresh) {
+      // Deduplicated with any fetch under way; never rejects.
+      const fetching = publicBook(own).catch(() => null);
+      if (!book) book = await withinMs(fetching, BENCHMARK_WAIT_MS);
+    }
+    const failed = !book && publicBookFailure(own) !== null;
+    if (!book) return { e: null, book, failed };
+    const cfg = this.state.config;
+    const capital = freed
+      ? { listableSat: floor10k(freed.roomSat), maxChannelSat: floor10k(Math.min(freed.roomSat, cfg.sellMaxChannelSats)) }
+      : await this.sellCapital({ refreshDeployed: false });
+    return { e: assessEligibility(book, capital), book, failed };
+  }
+
+  /**
+   * What the coins a close frees would bring sold on Magma, for the close
+   * list and the dead-capital alert: one sale at the market's price, after
+   * the service fee and the sale's own open and close. Null unless this node
+   * sells (selling on, a key Amboss accepts, its offers not all disabled by
+   * the operator or by Amboss) and offers like its own do (D8) — a lease rate
+   * nobody pays it is no reason to close anything. The room for it is what
+   * the deploy cap leaves after everything sold, promised and already in the
+   * wallet to be sold: freed coins come on top of those. Nothing is closed
+   * for it: closing stays the operator's (E3).
+   */
+  async closeResale(): Promise<CloseResale | null> {
+    const cfg = this.state.config;
+    if (!cfg.sellEnabled || !this.amboss.hasKey() || this.amboss.getValidity() === false) return null;
+    const offers = this.state.offerSync?.offers ?? [];
+    const off = (o: OfferSyncEntry) => o.amboss.status === "ADMIN_DISABLED" || !!this.offerControlOf(o.offerId).disabledByHandAt;
+    if (offers.length > 0 && offers.every(off)) return null;
+    // Right after a start nothing says yet what is sold: a full deploy cap
+    // would read as an empty one. (A short look, never a wait on Amboss.)
+    if (!this.magma.deployedKnown()) await withinMs(this.magma.refreshDeployed().catch(() => 0), BENCHMARK_WAIT_MS);
+    if (!this.magma.deployedKnown()) return null;
+    const capRoomSat = Math.max(0, cfg.sellMaxDeploySats - this.capital.deployedSat() - this.capital.reservedSat());
+    const { listableSat } = await this.sellCapital({ refreshDeployed: false });
+    const roomSat = capRoomSat - listableSat;
+    const maxChannelSat = Math.min(roomSat, cfg.sellMaxChannelSats);
+    if (maxChannelSat <= 0) return null;
+    // Judged by what it could list with the room filled: with everything
+    // leased, "nothing to list" would hide what the freed coins could do.
+    const { e, book } = await this.cachedEligibility({ roomSat: capRoomSat });
+    if (!e || (e.verdict !== "possible_but_slow" && e.verdict !== "realistic")) return null;
+    const market = marketPrice({ ambossFeePpm: ambossFeeOf(book?.offers) });
+    if (!market) return null;
+    const costs = await onchainCosts(this.readLnd);
+    const share = 1 - saleFeeConfig().bps / 10_000;
+    return {
+      roomSat,
+      maxChannelSat,
+      minChannelSat: SMALLEST_ORDER_SAT,
+      leaseDays: Math.round(DEFAULT_LEASE_BLOCKS / 144),
+      netSat: (size) => (linePpmAt(market, size) / 1_000_000) * size * share - costs.openCostSat - costs.closeCostSat,
     };
   }
 
@@ -7595,8 +7715,8 @@ export class Autopilot {
     return this.runOnce();
   }
 
-  /** Run the autopilot once: fees, then rebalances, then channel opens, then
-   *  Magma offer upkeep (each if enabled). */
+  /** Run the autopilot once: fees, then rebalances, then Magma offer upkeep,
+   *  then channel opens (each if enabled). */
   async runOnce(): Promise<AutopilotRun> {
     const emptyRun: AutopilotRun = {
       at: new Date().toISOString(),
@@ -7717,13 +7837,17 @@ export class Autopilot {
         deadlineMs: WORK_DEADLINES_MS.stage + Math.max(1, this.state.config.maxRebalancesPerRun) * WORK_DEADLINES_MS.perRefill,
         history: "rebalances",
       });
-      const channels = await stage("channels", "channels", this.state.config.channelEnabled, () => this.runChannels(writeLnd), { history: "channels" });
       // The offer upkeep (with selling on), then the finished leases' channels
-      // (with auto-close on — selling on or off).
+      // (with auto-close on — selling on or off). Before the channel stage:
+      // what the offers list now is what that stage leaves for Magma
+      // (offersTake). The other way round, an offer sold out until this run
+      // was still paused when the channel stage asked, and a routing open took
+      // the coins it was listed with minutes later (2026-12-26).
       const sells = await stage("magma", "magma", true, async () => [...(await this.runSell()), ...(await this.closeEndedLeases())], {
         history: "sells",
         offerLock: true,
       });
+      const channels = await stage("channels", "channels", this.state.config.channelEnabled, () => this.runChannels(writeLnd), { history: "channels" });
       // Advertised-size upkeep: only gossips when a channel's bucket moved.
       // (Its failure used to be swallowed — `.catch(() => [])` — so LND not
       // answering it left no trace; now it is the area's error.) Under the

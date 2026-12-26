@@ -181,12 +181,20 @@ test("a channel open's cooldown is on disk before the run goes on", async (t) =>
   node.peers.push(suggestion.pubkey); // connected: the open goes straight through
   seams.channelSuggestions = async () => ({ suggestions: [suggestion] });
   seams.openFeeRate = async () => 2; // LND's economy estimate (the fake has none)
-  const onDiskMidRun = laterStageFails(t, seams, dir);
+  // What is on disk as the stage ends (the offers' upkeep comes before it).
+  const stages = autopilot as unknown as { runChannels: (writeLnd: unknown) => Promise<unknown[]> };
+  const run = stages.runChannels.bind(autopilot);
+  let saved: { lastChannelOpenAt?: string } = {};
+  stages.runChannels = async (writeLnd) => {
+    const opened = await run(writeLnd);
+    saved = JSON.parse(readFileSync(join(dir, "autopilot.json"), "utf8"));
+    return opened;
+  };
 
   await autopilot.runOnce();
   assert.equal(node.callsTo("default.openChannel").length, 1);
   // The cooldown is all that keeps the next run from opening again.
-  assert.ok(onDiskMidRun().lastChannelOpenAt, "saved right after the open");
+  assert.ok(saved.lastChannelOpenAt, "saved right after the open");
 });
 
 test("each rebalance payment's spend, cooldown and backoff are on disk before the run goes on", async (t) => {

@@ -191,7 +191,7 @@ export const MIN_LISTED_SAMPLE = 5;
  * orders of half a year were smaller. (Below it the window's minimum only
  * followed every small move of the mempool.)
  */
-const SMALLEST_ORDER_SAT = 250_000;
+export const SMALLEST_ORDER_SAT = 250_000;
 
 /**
  * How far one step moves an offer's price when it is read from LISTED offers

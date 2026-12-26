@@ -858,12 +858,16 @@ its holder. Waits and deferrals are the stage's decision note, never failed runs
 of history, not one per run. Every open takes the shared on-chain mutex and capital ledger.
 **Capital gate (`leaveForMagma`, D10):** with selling on, the coins Magma can
 list — spendable, within the deploy cap's headroom — are held for it when ALL of these hold:
-Amboss accepts the key and an offer of this node is listed (enabled); the selling check says
+Amboss accepts the key and an offer of this node is listed. The offer upkeep runs before the
+channel stage: when leases end, a sold-out offer is listed again first, and no routing open takes
+the coins it sells. (While Amboss doesn't answer, one paused for lack of coins counts as listed, for
+a day at most.) An offer off the market for any other reason holds nothing, and one nothing is
+listed again for (auto-relist off, or its terms yours) only what it still has for sale. The selling check says
 better than "not realistic" (offers like this node's sell at least about once a year); and
 the lease income this capital can expect (how often offers like it fill — capped, once its own
 offer has been listed 60 days, by its own record: (fills + 1) / (years listed + ½) — × what one
 fill nets at the market's price, after on-chain costs and the service
-fee, over the capital it could list) beats what a sat of this node's channels at least ~30
+fee, over the capital held — the same coins at most once per 30-day lease) beats what a sat of this node's channels at least ~30
 days (4,320 blocks) old earned, capacity-weighted (until 2026-10-25 the median channel: 0 on
 a node where most route nothing). The rest stays free for routing opens; the open waits
 ("deferred") only when what is left can't fund the smallest open, and every note says how
@@ -872,6 +876,10 @@ a restart: it is cached in memory) — or the comparison fails — the last one 
 said so, holding no more than the offer can list now; past that, or with none on record, what
 the listed offer can list is held, on the safe side (an order it accepts must find its coins). Without routing history or a market price, nothing is held — a node can always open
 its first channels. This is the one place capital allocation is unified across routing vs leasing.
+Where this node sells and offers like its own do, the close list and the dead-capital alert also
+say what the coins a close frees would bring sold on Magma — one 30-day lease at the market's
+price, after that close, the sale's own open and close and the service fee, never beyond the
+room the deploy cap leaves beside what is sold and what the wallet already has to sell. It is a figure, not a rule: it changes neither the list nor its order.
 **Close list** (`rankCloseCandidates`): a channel under 30 days old — or whose age can't be
 told — is never a candidate. One that routed is protected for what it earns only when its 60-day
 earnings (its own fees plus those of the forwards it brought in) on its local balance reach a

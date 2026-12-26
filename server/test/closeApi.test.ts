@@ -116,6 +116,11 @@ test("the dead-capital alert counts only channels whose peer is there and whose 
   const [one] = deadCapitalAlerts([c(), c({ capitalFreedSats: 2_500_000 }), c({ flow60dSats: 50_000 })]);
   assert.match(one.message, /^2 channels have routed nothing in 60 days — 3,500,000 sat of yours earn nothing there\./);
   assert.equal(one.level, "info");
+  assert.doesNotMatch(one.message, /Magma/, "a node that can't sell isn't told what a sale would bring");
+  // Where this node sells: what those coins would bring (the routing one's isn't in it).
+  const sold = { netSats: 9_000, leaseDays: 30 };
+  const [selling] = deadCapitalAlerts([{ ...c(), resale: sold }, { ...c(), resale: null }, { ...c({ flow60dSats: 50_000 }), resale: sold }]);
+  assert.match(selling.message, /earn nothing there\. Closed and sold on Magma, they would bring about 9,000 sat per 30-day lease at the market price, after all costs — each time buyers take them\. Channels → Channels to close lists them/);
 });
 
 test("GET /suggestions/close: where a close's capital could go names the opens the channel autopilot would make — not the top suggestions as ranked", async (t) => {
