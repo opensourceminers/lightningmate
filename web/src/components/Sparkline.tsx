@@ -24,9 +24,9 @@ export function Sparkline({
   const area = `0,${height} ${line} ${width},${height}`;
 
   return (
-    <svg width={width} height={height} className="spark" aria-hidden="true">
+    <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none" className="spark" aria-hidden="true">
       <polygon points={area} fill={color} fillOpacity="0.12" />
-      <polyline points={line} fill="none" stroke={color} strokeWidth="1.5" strokeLinejoin="round" strokeLinecap="round" />
+      <polyline points={line} fill="none" stroke={color} strokeWidth="1.5" vectorEffect="non-scaling-stroke" strokeLinejoin="round" strokeLinecap="round" />
     </svg>
   );
 }

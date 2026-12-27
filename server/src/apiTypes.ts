@@ -119,7 +119,7 @@ export type { MyOffer } from "./services/magmaApi.js";
 export type { BuyOffer, ConditionCheck } from "./services/magmaBuy.js";
 export type { DeskResult, MagmaOrderLocal } from "./services/magmaDesk.js";
 export type { Eligibility, EligibilityVerdict } from "./services/magmaEligibility.js";
-export type { ClearingStats } from "./services/magmaHistory.js";
+export type { ClearingStats, MarketSale } from "./services/magmaHistory.js";
 export type { MagmaPhase } from "./services/magmaJournal.js";
 export type { MagmaPurchase, PurchaseState } from "./services/magmaPurchases.js";
 export type {

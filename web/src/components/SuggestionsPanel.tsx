@@ -188,13 +188,13 @@ export function SuggestionsPanel() {
       </div>
 
       {ps && rows.length ? (
-        <div className="feerec-chips">
-          <span className="feerec-chip s-good">{ps.selectedCount} suggestions</span>
-          <span className="feerec-chip s-explore">+{ps.estimatedNewReach} new reach</span>
+        <div className="sug-facts">
+          <span>{ps.selectedCount} suggestions</span>
+          <span>+{ps.estimatedNewReach} new reach</span>
           {data?.hasDemandData ? (
-            <span className="feerec-chip s-cost">{ps.demandCoveragePct}% demand covered</span>
+            <span>{ps.demandCoveragePct}% demand covered</span>
           ) : null}
-          <span className="feerec-bench muted">diversified across clusters · sized to your node</span>
+          <span>diversified across clusters · sized to your node</span>
         </div>
       ) : null}
 
@@ -229,7 +229,7 @@ export function SuggestionsPanel() {
                   </td>
                   <td>
                     <div className="sug-peer">
-                      <NodeLink pubkey={s.pubkey} alias={s.alias} /> {s.hasClearnet ? "🌐" : "🧅"}
+                      <NodeLink pubkey={s.pubkey} alias={s.alias} /> {s.hasClearnet ? null : <span className="sug-badge">Tor only</span>}
                       {s.lnplus ? (
                         <a
                           className={`lnp-chip${s.lnplus.scoreEffectPct < 0 ? " neg" : ""}`}

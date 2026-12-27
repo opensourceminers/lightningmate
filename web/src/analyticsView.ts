@@ -155,7 +155,7 @@ export type TopChannelsState =
 
 export function topChannelsState(
   polled: { data: { perChannel: ChannelForwardStat[] } | null; error: string | null; updatedAt: number | null },
-  n = 5,
+  n = 7,
 ): TopChannelsState {
   if (!polled.data) {
     return polled.error ? { kind: "error", text: `The routing report couldn't be read (${polled.error}).` } : { kind: "loading" };
@@ -366,7 +366,6 @@ export interface PnlCostPart {
   key: string;
   label: string;
   sats: number;
-  cls: string;
   /** What the legend says beside the amount (counts, unknowns). */
   note?: string;
 }
@@ -375,29 +374,27 @@ export interface PnlCostPart {
  *  many of them had a part that couldn't be worked out — never a bare 0. */
 export function pnlCostParts(p: PnlSummary): PnlCostPart[] {
   const parts: PnlCostPart[] = [
-    { key: "open", label: "Opens", sats: p.channelOpenCostSats, cls: "c-open" },
+    { key: "open", label: "Opens", sats: p.channelOpenCostSats },
     {
       key: "rebal",
       label: "Rebalance",
       sats: p.rebalanceCostSats,
-      cls: "c-rebal",
       note: (() => {
         const whose = rebalanceWhoseNote(p.rebalanceNotLogged, p.rebalanceBeforeLog, p.rebalanceLogSince);
         return whose ? `incl. ${whose}` : undefined;
       })(),
     },
-    { key: "close", label: "Closes", sats: p.channelCloseCostSats, cls: "c-close", note: closeNote(p) },
+    { key: "close", label: "Closes", sats: p.channelCloseCostSats, note: closeNote(p) },
   ];
   if (p.inboundPurchaseCostSats > 0 || p.inboundPurchaseCount > 0) {
     parts.push({
       key: "inbound",
       label: "Inbound bought",
       sats: p.inboundPurchaseCostSats,
-      cls: "c-inbound",
       note: `${p.inboundPurchaseCount} purchase${p.inboundPurchaseCount === 1 ? "" : "s"} (invoice + routing fee)`,
     });
   }
-  if (p.serviceFeePaidSats > 0) parts.push({ key: "fee", label: "Fee", sats: p.serviceFeePaidSats, cls: "c-fee" });
+  if (p.serviceFeePaidSats > 0) parts.push({ key: "fee", label: "Fee", sats: p.serviceFeePaidSats });
   return parts;
 }
 

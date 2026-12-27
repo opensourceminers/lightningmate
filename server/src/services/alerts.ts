@@ -7,6 +7,8 @@ import type { MagmaOverduePayment, MagmaRefund, MagmaRefusal, MagmaUnpaidChannel
 
 export interface Alert {
   level: "warn" | "info";
+  /** What it is about, for a view that says the same elsewhere. */
+  topic?: "dead_capital";
   message: string;
   /** Where the app deals with it: a button beside the alert (review
    *  2026-11-10, SET-4 — "in Settings" leads there). */
@@ -430,14 +432,16 @@ export function deadCapitalAlerts(
   // telling the operator (2026-12-26: ~20M idle, ~47,000 sat a lease unsold).
   const resale = dead.reduce((s, c) => s + (c.resale?.netSats ?? 0), 0);
   const days = dead.find((c) => c.resale)?.resale?.leaseDays;
-  const sold = resale > 0 && days ? `Closed and sold on Magma, they would bring about ${resale.toLocaleString("en-US")} sat per ${days}-day lease at the market price, after all costs — each time buyers take them. ` : "";
+  const sold = resale > 0 && days ? `Closed and sold on Magma, they would bring about ${resale.toLocaleString("en-US")} sat per ${days}-day lease after all costs, each time buyers take them. ` : "";
   return [
     {
       level: "info",
+      topic: "dead_capital",
+      link: { tab: "channels", sub: "close", label: "Channels to close" },
       message:
         `${dead.length} channel${dead.length === 1 ? " has" : "s have"} routed nothing in 60 days — ${sats.toLocaleString("en-US")} sat of yours earn nothing there. ` +
         sold +
-        "Channels → Channels to close lists them with what a close frees and costs. LightningMate doesn't close channels by itself.",
+        "LightningMate doesn't close channels by itself.",
     },
   ];
 }

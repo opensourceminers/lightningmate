@@ -140,6 +140,7 @@ export type {
   MagmaSellOfferState,
   MagmaSellRecommendation,
   MagmaV2Report,
+  MarketSale,
   MarketView,
   MaxHtlcChange,
   MyOffer,

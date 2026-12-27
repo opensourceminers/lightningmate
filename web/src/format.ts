@@ -27,7 +27,8 @@ export function fiat(sats: number, btcPrice: number | null, currency: string): s
   const value = (sats / 100_000_000) * btcPrice;
   const symbol = FIAT_SYMBOL[currency] ?? "";
   const digits = Math.abs(value) >= 1000 ? 0 : 2;
-  return `${symbol}${value.toLocaleString("en-US", { maximumFractionDigits: digits, minimumFractionDigits: digits })}`;
+  // (The sign in front of the symbol: "−$1.06", not "$-1.06".)
+  return `${value < 0 ? "−" : ""}${symbol}${Math.abs(value).toLocaleString("en-US", { maximumFractionDigits: digits, minimumFractionDigits: digits })}`;
 }
 
 export function timeAgo(iso: string): string {

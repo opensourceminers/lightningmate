@@ -20,11 +20,13 @@ import {
   popularLeaseBlocks,
   purchasesSeen,
   refreshMagmaHistory,
+  salesBehind,
   standardLeaseBlocks,
   keptLeaseBlocks,
   COMMON_LEASE_BLOCKS,
   DEFAULT_LEASE_BLOCKS,
   type ClearingStats,
+  type MarketSale,
   type MarketPrice,
   type OwnOrder,
   type OwnSale,
@@ -417,6 +419,8 @@ export interface MagmaV2Report {
     pendingSellerOpens: number;
     /** What 30-day leases sold for, at your offer's representative size. */
     clearing: ClearingStats | null;
+    /** The sales that price is read from, newest first. */
+    recentSales: MarketSale[];
     /** Market-wide activity, so "nothing sells" can be told from "we don't sell". */
     marketActivity: { orders: number; perDay: number; windowDays: number } | null;
     /** Hours since we last refreshed the Amboss sale history. */
@@ -1560,6 +1564,7 @@ export async function getMagmaRecommendations(
       pendingSellerOrders: pendingSeller,
       pendingSellerOpens: awaitingOpen,
       clearing: reportClearing,
+      recentSales: standardMarket ? salesBehind(standardMarket, { own, ambossFeePpm }) : [],
       marketActivity: marketActivity(),
       historyAgeHours: magmaHistoryAgeHours(),
       popularLeaseBlocks: popularLease,

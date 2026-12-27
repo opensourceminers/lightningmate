@@ -7,15 +7,15 @@ import { scoreBar } from "../analyticsView";
 import { Skeleton } from "./Skeleton";
 
 const GRADE_COLOR: Record<string, string> = {
-  A: "#34d399",
-  B: "#5eead4",
-  C: "#f7931a",
-  D: "#fdba74",
-  F: "#ff7a7a",
+  A: "var(--green)",
+  B: "var(--green)",
+  C: "var(--amber)",
+  D: "var(--amber)",
+  F: "var(--red)",
 };
 
 // Colour each category bar by its own score so weak spots stand out.
-const barColor = (s: number) => (s >= 0.7 ? "#34d399" : s >= 0.4 ? "#f7931a" : "#ff7a7a");
+const barColor = (s: number) => (s >= 0.7 ? "var(--green)" : s >= 0.4 ? "var(--amber)" : "var(--red)");
 
 const R = 52;
 const CIRC = 2 * Math.PI * R;
@@ -28,14 +28,9 @@ export function HealthScore() {
   const color = data ? GRADE_COLOR[data.grade] ?? "#f7931a" : "#f7931a";
 
   return (
-    <section className="panel score">
+    <section className="panel mini score">
       <div className="panel-head">
         <h2>Node health</h2>
-        {data?.rank ? (
-          <span className="rank-badge" title={`#${data.rank.position} of ${data.rank.total} nodes`}>
-            top {Math.max(1, Math.round((1 - data.rank.percentile) * 100))}% · #{data.rank.position}
-          </span>
-        ) : null}
       </div>
 
       {error ? (
@@ -47,6 +42,7 @@ export function HealthScore() {
       {data ? (
         <>
           <div className="score-body">
+            <div className="score-top">
             <div className="score-ring-wrap">
               <svg viewBox="0 0 120 120" className="score-ring">
                 <circle cx="60" cy="60" r={R} className="ring-track" />
@@ -63,13 +59,19 @@ export function HealthScore() {
                 />
               </svg>
               <div className="ring-center">
-                <span className="ring-num" style={{ color }}>
-                  {Math.round(animated)}
-                </span>
-                <span className="ring-grade" style={{ color }} title={data.provisional ?? undefined}>
+                <span className="ring-num">{Math.round(animated)}</span>
+              </div>
+              </div>
+              <div>
+                <b className="score-grade" title={data.provisional ?? undefined}>
                   Grade {data.grade}
                   {data.provisional ? " · provisional" : ""}
-                </span>
+                </b>
+                {data.rank ? (
+                  <span className="tile-hero-sub">
+                    top {Math.max(1, Math.round((1 - data.rank.percentile) * 100))}% of the network, #{data.rank.position} of {data.rank.total.toLocaleString("en-US")}
+                  </span>
+                ) : null}
               </div>
             </div>
 

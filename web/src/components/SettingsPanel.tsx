@@ -197,9 +197,9 @@ export function SettingsPanel({ onChange, version, initialSection }: { onChange:
   };
 
   return (
-    <>
+    <div className="set-grid">
+    <div className="set-col">
     <section className="panel">
-      <div className="panel-head"><h2>Settings</h2></div>
 
       {/* Each section shows its switches and its state; what explains them
           is one click away (2026-10-24: the page ran to 815 words). Amboss
@@ -222,6 +222,8 @@ export function SettingsPanel({ onChange, version, initialSection }: { onChange:
         )}
       </div>
 
+    </section>
+    <section className="panel">
       <h3 className="sub">Fiat currency</h3>
       <div className="seg">
         {CURRENCIES.map((c) => (
@@ -238,6 +240,12 @@ export function SettingsPanel({ onChange, version, initialSection }: { onChange:
 
       {error ? <p className="banner error">{error}</p> : null}
 
+    </section>
+    <BackupCard />
+    </div>
+
+    <div className="set-col">
+    <section className="panel">
       <h3 className="sub set-target" id="set-privacy" tabIndex={-1}>
         Privacy
       </h3>
@@ -297,6 +305,8 @@ export function SettingsPanel({ onChange, version, initialSection }: { onChange:
         </>
       ) : null}
 
+    </section>
+    <section className="panel">
       <h3 className="sub set-target" id="set-lsp" tabIndex={-1}>
         LSP mode (experimental)
       </h3>
@@ -387,17 +397,8 @@ export function SettingsPanel({ onChange, version, initialSection }: { onChange:
         </details>
       ) : null}
 
-      <Fold id="words" title="What the words mean">
-        <dl className="node-facts glossary">
-          {GLOSSARY.map(([word, meaning]) => (
-            <Fragment key={word}>
-              <dt>{word}</dt>
-              <dd>{meaning}</dd>
-            </Fragment>
-          ))}
-        </dl>
-      </Fold>
-
+    </section>
+    <section className="panel">
       <h3 className="sub">About</h3>
       <div className="apply-row">
         <span className="muted">
@@ -415,9 +416,19 @@ export function SettingsPanel({ onChange, version, initialSection }: { onChange:
         <span className="muted small">for support — no keys or secrets</span>
       </div>
       {diagError ? <p className="banner error">{diagError}</p> : null}
-    </section>
+      <Fold id="words" title="What the words mean">
+        <dl className="node-facts glossary">
+          {GLOSSARY.map(([word, meaning]) => (
+            <Fragment key={word}>
+              <dt>{word}</dt>
+              <dd>{meaning}</dd>
+            </Fragment>
+          ))}
+        </dl>
+      </Fold>
 
-    <BackupCard />
-    </>
+    </section>
+    </div>
+    </div>
   );
 }

@@ -82,6 +82,26 @@ export function App() {
           <span className="brand-name">Lightning Mate</span>
           <span className="brand-sub">Lightning node manager</span>
         </span>
+        <nav className="tabs">
+          {TABS.map((t) => (
+            <button
+              key={t.id}
+              className={`tab ${tab === t.id ? "active" : ""}`}
+              onClick={() => {
+                setTab(t.id);
+                setPendingSub(undefined);
+              }}
+            >
+              <TabIcon id={t.id} />
+              {t.label}
+              {t.id === "autopilot" && apUnsaved ? (
+                <span className="tab-dot" title="Unsaved settings" aria-label="unsaved settings">
+                  •
+                </span>
+              ) : null}
+            </button>
+          ))}
+        </nav>
         <div className="topbar-right">
           <button
             type="button"
@@ -113,27 +133,6 @@ export function App() {
           </button>
         </div>
       </header>
-
-      <nav className="tabs">
-        {TABS.map((t) => (
-          <button
-            key={t.id}
-            className={`tab ${tab === t.id ? "active" : ""}`}
-            onClick={() => {
-              setTab(t.id);
-              setPendingSub(undefined);
-            }}
-          >
-            <TabIcon id={t.id} />
-            {t.label}
-            {t.id === "autopilot" && apUnsaved ? (
-              <span className="tab-dot" title="Unsaved settings" aria-label="unsaved settings">
-                •
-              </span>
-            ) : null}
-          </button>
-        ))}
-      </nav>
 
       {anyError ? (
         <div className="banner error" role="alert">

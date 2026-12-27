@@ -11,10 +11,10 @@ export function WalletPanel({ price }: { price?: PriceInfo | null }) {
     <div>
       <div className="subnav">
         <button className={`subtab ${sub === "lightning" ? "active" : ""}`} onClick={() => setSub("lightning")}>
-          ⚡ Lightning
+          Lightning
         </button>
         <button className={`subtab ${sub === "onchain" ? "active" : ""}`} onClick={() => setSub("onchain")}>
-          ⛓ On-chain
+          On-chain
         </button>
       </div>
       {sub === "lightning" ? <PaymentsPanel price={price} /> : <OnchainPanel price={price} />}

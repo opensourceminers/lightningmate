@@ -35,6 +35,7 @@ import { startApi } from "./helpers/apiHarness.js";
 import { installChain, installPayments, paymentRpc } from "./helpers/chain.js";
 import { makeTempDir } from "./helpers/tmp.js";
 import { feeEnv, quiet } from "./helpers/lifecycle.js";
+import { incomeSpans } from "../src/services/pnl.js";
 
 const DAY = 86_400_000;
 const hash = (n: number) => n.toString(16).padStart(64, "0");
@@ -691,4 +692,38 @@ test("malformed daily rebalance sums are checked on load: repaired where the num
   const p = await api.request("GET", "/pnl?days=3650");
   assert.equal(p.status, 200, JSON.stringify(p.body));
   assert.equal(p.body.rebalanceCostSats, 52);
+});
+
+test("the income over the window: at most 30 equal spans ending now, each with its routing, leases and forwards — nothing from outside it, and \"All\" starts with the first income", () => {
+  const now = Date.parse("2026-12-27T12:00:00Z");
+  const ago = (days: number) => new Date(now - days * 86_400_000).toISOString();
+  const month = incomeSpans(
+    [
+      { createdAt: ago(0), feeMsat: 1_400 },
+      { createdAt: ago(0.5), feeMsat: 1_400 },
+      { createdAt: ago(29.9), feeMsat: 7_000 },
+      { createdAt: ago(31), feeMsat: 99_000 },
+    ],
+    [{ at: ago(25.5), leaseSats: 3_492 }, { at: ago(3.5) }, { at: ago(40), leaseSats: 5_000 }],
+    30,
+    now,
+  );
+  assert.equal(month.length, 30);
+  assert.equal(month[29].to, new Date(now).toISOString());
+  assert.equal(month[0].from, ago(30));
+  for (let i = 1; i < month.length; i++) assert.equal(month[i].from, month[i - 1].to, "no gap between two spans");
+  // (Added up in msat before rounding: 1.4 + 1.4 sat are 3, not 1 + 1.)
+  assert.deepEqual([month[29].routingSats, month[29].forwards], [3, 2]);
+  assert.deepEqual([month[0].routingSats, month[0].forwards], [7, 1]);
+  assert.equal(month.reduce((s, x) => s + x.leaseSats, 0), 3_492, "the lease sold 40 days ago isn't in it; one whose fee isn't known counts 0");
+  assert.equal(month[4].leaseSats, 3_492);
+  // A year: spans of 13 days, and none of them before the window by more than a span.
+  const year = incomeSpans([{ createdAt: ago(364), feeMsat: 5_000 }], [], 365, now);
+  assert.ok(year.length <= 30 && year.length >= 28, String(year.length));
+  assert.equal(year[0].routingSats, 5);
+  // "All" is not a hundred years of nothing.
+  const all = incomeSpans([{ createdAt: ago(59.5), feeMsat: 5_000 }], [], 36_500, now);
+  assert.equal(all.length, 30);
+  assert.equal(all[0].routingSats, 5);
+  assert.equal(incomeSpans([], [], 36_500, now).length, 30);
 });

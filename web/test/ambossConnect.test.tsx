@@ -226,7 +226,9 @@ test("SET-1: the way into Settings carries its word; on a phone the gear alone, 
   assert.match(app, /<TabIcon id="settings" \/>\n\s+<span className="gear-word">Settings<\/span>/);
   const css = src("../src/styles.css");
   assert.match(css, /\.gear \{[^}]*color: var\(--text\);/, "text colour, not muted");
-  assert.match(css, /@media \(max-width: 760px\) \{\n\s+\.gear \{ width: 40px; height: 40px;[^}]*\}\n\s+\.gear-word \{ display: none; \}/);
+  assert.doesNotMatch(css.slice(css.lastIndexOf("\n.gear { color: var(--text); }") + 5), /\n\s*\.gear[^{:.]*\{[^}]*color: var\(--muted\)/, "and nothing after it greys it");
+  assert.match(css, /@media \(max-width: 1120px\) \{ \.gear-word[^{]*\{ display: none; \}/, "a narrow bar: the gear alone");
+  assert.match(css.slice(css.lastIndexOf("@media (max-width: 760px)")), /\n\s+\.gear \{ width: 40px; height: 40px;/);
 });
 
 test("SET-4: every 'in Settings' leads there — the link opens Settings at its section", async () => {

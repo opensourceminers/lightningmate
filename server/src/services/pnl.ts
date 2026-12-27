@@ -6,7 +6,7 @@ import {
   getWalletInfo,
   type AuthenticatedLnd,
 } from "lightning";
-import { getFlowSummary } from "./forwards.js";
+import { readForwardEvents } from "./forwards.js";
 import type { RebalanceLog } from "./rebalanceLog.js";
 import type { EarningsLog } from "./earningsLog.js";
 import type { ServiceFeeLedger } from "./serviceFee.js";
@@ -82,8 +82,60 @@ export interface PnlSummary {
   serviceFeePaidSats: number;
   totalCostSats: number;
   netProfitSats: number;
+  /** Volume forwarded over the window. */
+  routedSats: number;
+  /** Income over the window in equal spans ending now, oldest first (never a
+   *  partial last day, which reads as a collapse). */
+  income: IncomeSpan[];
   /** What the figures can't see, in words. */
   notes: string[];
+}
+
+/** What came in during one span: routing fees, and leases sold. */
+export interface IncomeSpan {
+  from: string;
+  to: string;
+  routingSats: number;
+  leaseSats: number;
+  forwards: number;
+}
+
+const INCOME_SPANS = 30;
+const DAY_MS = 86_400_000;
+
+/** The window's income in at most 30 spans of whole days, ending now. A window
+ *  that reaches back before the first income ("All") starts with it. */
+export function incomeSpans(
+  events: readonly { createdAt: string; feeMsat: number }[],
+  sales: readonly { at: string; leaseSats?: number }[],
+  windowDays: number,
+  nowMs: number,
+): IncomeSpan[] {
+  let first = nowMs;
+  for (const e of events) first = Math.min(first, Date.parse(e.createdAt));
+  for (const s of sales) first = Math.min(first, Date.parse(s.at));
+  const days = Math.min(windowDays, windowDays > 366 ? Math.max(INCOME_SPANS, Math.ceil((nowMs - first) / DAY_MS)) : windowDays);
+  const spanMs = Math.max(1, Math.ceil(days / INCOME_SPANS)) * DAY_MS;
+  const n = Math.max(1, Math.ceil((days * DAY_MS) / spanMs));
+  const spans = Array.from({ length: n }, () => ({ msat: 0, leaseSats: 0, forwards: 0 }));
+  const at = (iso: string) => spans[n - 1 - Math.floor((nowMs - Date.parse(iso)) / spanMs)];
+  for (const e of events) {
+    const s = at(e.createdAt);
+    if (!s) continue;
+    s.msat += e.feeMsat;
+    s.forwards += 1;
+  }
+  for (const sale of sales) {
+    const s = at(sale.at);
+    if (s) s.leaseSats += sale.leaseSats ?? 0;
+  }
+  return spans.map((s, i) => ({
+    from: new Date(nowMs - (n - i) * spanMs).toISOString(),
+    to: new Date(nowMs - (n - 1 - i) * spanMs).toISOString(),
+    routingSats: Math.round(s.msat / 1000),
+    leaseSats: s.leaseSats,
+    forwards: s.forwards,
+  }));
 }
 
 export interface PnlSources {
@@ -187,7 +239,7 @@ export async function getPnl(lnd: AuthenticatedLnd, src: PnlSources, windowDays:
     ...(src.serviceFees?.entries?.() ?? []).flatMap((e) => (e.paymentHash ? [e.paymentHash] : [])),
   ]);
   const [flows, facts, rebalancing, sends] = await Promise.all([
-    getFlowSummary(lnd, windowDays),
+    readForwardEvents(lnd, windowDays, nowMs),
     readChainFacts(lnd, nowMs, src.closeTxs),
     rebalanceCosts(lnd, src.rebalanceLog, cutoff, nowMs),
     lightningPaymentFees(lnd, cutoff, counted, nowMs),
@@ -204,7 +256,7 @@ export async function getPnl(lnd: AuthenticatedLnd, src: PnlSources, windowDays:
   const ledgerFeeSats = (src.serviceFees?.paidSince(cutoff) ?? []).reduce((sum, f) => sum + f.paidSats + f.routingFeeSats, 0);
   const serviceFeePaidSats = legacyFeeSats + ledgerFeeSats;
 
-  const routingRevenueSats = flows.totalFeesEarnedSats;
+  const routingRevenueSats = Math.round(flows.events.reduce((sum, e) => sum + e.feeMsat, 0) / 1000);
   const totalCostSats = chain.openCostSats + chain.closeCostSats + rebalancing.feeSats + bought.sats + serviceFeePaidSats;
 
   const notes: string[] = [];
@@ -222,7 +274,7 @@ export async function getPnl(lnd: AuthenticatedLnd, src: PnlSources, windowDays:
   return {
     windowDays,
     routingRevenueSats,
-    forwardCount: flows.totalForwards,
+    forwardCount: flows.events.length,
     magmaRevenueSats,
     magmaSaleCount: saleRecords.length,
     rebalanceCostSats: rebalancing.feeSats,
@@ -243,6 +295,8 @@ export async function getPnl(lnd: AuthenticatedLnd, src: PnlSources, windowDays:
     serviceFeePaidSats,
     totalCostSats,
     netProfitSats: routingRevenueSats + magmaRevenueSats - totalCostSats,
+    routedSats: flows.events.reduce((sum, e) => sum + e.tokens, 0),
+    income: incomeSpans(flows.events, saleRecords, windowDays, nowMs),
     notes,
   };
 }

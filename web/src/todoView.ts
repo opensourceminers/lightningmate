@@ -1,4 +1,4 @@
-import type { ChannelView, DashboardData } from "./types";
+import type { Alert, ChannelView, DashboardData } from "./types";
 import { satsCompact } from "./format";
 import { offlineLabel } from "./closeView";
 import { autopilotDigest, type DigestItem } from "./autopilotView";
@@ -14,12 +14,18 @@ import { noForwardsIn7d } from "./analyticsView";
 export interface TodoItem {
   key: string;
   text: string;
+  /** What is behind it, under the line. */
+  more?: string;
   warn: boolean;
   /** Where the line leads: a node's details, or a tab. */
   node?: { pubkey: string; alias: string };
   tab?: string;
   sub?: string;
 }
+
+/** An alert that tells rather than warns, and goes by itself: it belongs on
+ *  the start page's list, not above every page. */
+export const isNote = (a: Alert): boolean => a.level === "info" && !a.id;
 
 /** Peers named one by one before the rest become a count. */
 const NAMED_OFFLINE = 3;
@@ -49,7 +55,7 @@ function foldSameTrouble(items: DigestItem[]): DigestItem[] {
   return out;
 }
 
-export function todoItems(d: DashboardData, channels: readonly ChannelView[] | null | undefined, nowMs = Date.now()): { todo: TodoItem[]; footnote: string | null } {
+export function todoItems(d: DashboardData, channels: readonly ChannelView[] | null | undefined, nowMs = Date.now(), alerts: readonly Alert[] = []): { todo: TodoItem[]; footnote: string | null } {
   const todo: TodoItem[] = [];
 
   // A peer away for days: coins that can't move. Biggest stake first.
@@ -83,7 +89,14 @@ export function todoItems(d: DashboardData, channels: readonly ChannelView[] | n
   const refusals = refusalDigest(d.autopilot.magmaRefusals, d.autopilot.magmaRefusalReason);
   if (refusals) todo.push({ key: "magma-refusals", text: refusals, warn: true, tab: "market", sub: "orders" });
 
-  if (d.idleChannels && d.idleChannels.count > 0) {
+  const notes = alerts.filter(isNote);
+  notes.forEach((a, i) => {
+    const [first, ...rest] = a.message.split(/(?<=\.) (?=[A-Z])/);
+    todo.push({ key: `note-${a.topic ?? i}`, text: first, more: rest.join(" ") || undefined, warn: false, tab: a.link?.tab, sub: a.link?.sub });
+  });
+
+  // (The dead-capital note says it already, with what they'd bring.)
+  if (d.idleChannels && d.idleChannels.count > 0 && !notes.some((a) => a.topic === "dead_capital")) {
     const n = d.idleChannels.count;
     todo.push({
       key: "idle",

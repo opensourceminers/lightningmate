@@ -96,7 +96,7 @@ test("GET /suggestions/close: a channel sold on Magma or over LSPS1 is protected
 test("GET /alerts names the capital in channels that routed nothing in 60 days and says LightningMate doesn't close them — from the close list, computed in the background at most every 6 h (review 2026-11-10, CHAN-3)", async (t) => {
   t.mock.method(console, "log", () => undefined);
   const { api } = await setup(t);
-  const dead = (body: { message: string }[]) => body.filter((a) => /routed nothing in 60 days/.test(a.message));
+  const dead = (body: { message: string; topic?: string; link?: unknown }[]) => body.filter((a) => /routed nothing in 60 days/.test(a.message));
   // The first look starts the close list; the next one has it.
   const first = await api.request("GET", "/alerts");
   assert.equal(first.status, 200, JSON.stringify(first.body));
@@ -104,8 +104,11 @@ test("GET /alerts names the capital in channels that routed nothing in 60 days a
   const [alert] = dead((await api.request("GET", "/alerts")).body);
   assert.equal(
     alert?.message,
-    "1 channel has routed nothing in 60 days — 2,000,000 sat of yours earn nothing there. Channels → Channels to close lists them with what a close frees and costs. LightningMate doesn't close channels by itself.",
+    "1 channel has routed nothing in 60 days — 2,000,000 sat of yours earn nothing there. LightningMate doesn't close channels by itself.",
   );
+  // The way to the close list is the alert's button, not a sentence.
+  assert.deepEqual(alert?.link, { tab: "channels", sub: "close", label: "Channels to close" });
+  assert.equal(alert?.topic, "dead_capital");
 });
 
 test("the dead-capital alert counts only channels whose peer is there and whose 60 days were read whole, and is one line for all of them", () => {
@@ -120,7 +123,7 @@ test("the dead-capital alert counts only channels whose peer is there and whose 
   // Where this node sells: what those coins would bring (the routing one's isn't in it).
   const sold = { netSats: 9_000, leaseDays: 30 };
   const [selling] = deadCapitalAlerts([{ ...c(), resale: sold }, { ...c(), resale: null }, { ...c({ flow60dSats: 50_000 }), resale: sold }]);
-  assert.match(selling.message, /earn nothing there\. Closed and sold on Magma, they would bring about 9,000 sat per 30-day lease at the market price, after all costs — each time buyers take them\. Channels → Channels to close lists them/);
+  assert.match(selling.message, /earn nothing there\. Closed and sold on Magma, they would bring about 9,000 sat per 30-day lease after all costs, each time buyers take them\. LightningMate doesn't close channels by itself\.$/);
 });
 
 test("GET /suggestions/close: where a close's capital could go names the opens the channel autopilot would make — not the top suggestions as ranked", async (t) => {

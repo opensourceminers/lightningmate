@@ -385,7 +385,7 @@ const PRICED = (searched?: { search: unknown; seen: unknown }) => ({
     ],
   },
 });
-const priceButtons = (c: El) => all(c).filter((n) => n.nodeName === "BUTTON" && /^(Lowest|Low|Market|Premium)$/.test(n.textContent.trim()));
+const priceButtons = (c: El) => all(c).filter((n) => n.nodeName === "BUTTON" && /^(Lowest|Low|Near market|Premium)\d/.test(n.textContent.trim()));
 
 for (const [what, setup] of [
   ["the offers could not be read", () => {
@@ -417,7 +417,7 @@ test("a price button pressed while the offers are unread fills no form — and w
   a.magmaRecommendations = async () => REPORT;
   const { c, root } = await mount();
   // (Disabled; pressed anyway — a click that comes in before the render.)
-  propsOf(priceButtons(c).find((b) => b.textContent.trim() === "Market")!).onClick({ stopPropagation() {} });
+  propsOf(priceButtons(c).find((b) => b.textContent.trim().startsWith("Near market"))!).onClick({ stopPropagation() {} });
   await settle();
   assert.doesNotMatch(c.textContent, /New offer/);
   a.ambossMyOffers = read([OFFER]);

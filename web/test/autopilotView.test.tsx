@@ -346,7 +346,7 @@ test("a stage failing the same way run after run is a failure of every one of th
   assert.equal(autopilotTileFoot(ap({ lastRun: { applied: 2, attempted: 3, failed: 1, feeChanges: 2, rebalances: 0, sells: 0, opens: 0, maxHtlc: 0, errors: [] } }), NOW), "Last run 3m ago · 2 applied, 1 failed");
   assert.equal(autopilotTileFoot(ap({ lastRunAt: null }), NOW), "Has not run yet");
   const overview = readFileSync(new URL("../src/components/Overview.tsx", import.meta.url), "utf8");
-  assert.match(overview, /<div className="ap-foot">\{autopilotTileFoot\(a\)\}<\/div>/);
+  assert.match(overview, /<div className="ap-foot">\{lastRun \?\? autopilotTileFoot\(a\)\}<\/div>/);
   // "Run once now" on such a pass (the server returns every stage that
   // threw on the run itself).
   assert.equal(
@@ -774,8 +774,8 @@ test("help that was only a hover tooltip opens on a tap: a ? button that says wh
   assert.doesNotMatch(score, /title=\{c\.hint\}/);
   const sell = readFileSync(new URL("../src/components/MarketSell.tsx", import.meta.url), "utf8");
   assert.match(sell, /<span className="field-hint">\{f\.hint\}<\/span>/);
-  const overview = readFileSync(new URL("../src/components/Overview.tsx", import.meta.url), "utf8");
-  assert.match(overview, /<InfoTip text=\{d\.leaseBenchmark\.text\}/);
+  const earnings = readFileSync(new URL("../src/components/PnlOverview.tsx", import.meta.url), "utf8");
+  assert.match(earnings, /<InfoTip text=\{d\.leaseBenchmark\.text\}/);
 });
 
 // Review of P7: InfoTip stopped every key from reaching its parents — inside

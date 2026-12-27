@@ -379,6 +379,26 @@ export function marketPrice(q: MarketQuery = {}): MarketPrice | null {
   return every ? priceOf(every, fitPriceLine(every.sales) as PriceLine, blocks, "every_lease") : null;
 }
 
+/** One sale on the market's chart: when, the channel's size, and what its
+ *  seller got (ppm of the size, Amboss's own fee not in it). */
+export interface MarketSale {
+  at: number;
+  sizeSat: number;
+  ppm: number;
+}
+
+/** The other sellers' sales a market price is read from, newest first: leases
+ *  of its length within its window. */
+export function salesBehind(market: MarketPrice, q: MarketQuery = {}): MarketSale[] {
+  const since = Date.now() - market.windowDays * DAY;
+  return otherSales(q)
+    .filter(ofLease(market.blocks))
+    .filter((s) => s.at >= since)
+    .sort((a, b) => b.at - a.at)
+    .slice(0, 300)
+    .map((s) => ({ at: s.at, sizeSat: s.sizeSat, ppm: Math.round(s.netPpm) }));
+}
+
 /** A market price at one channel size. */
 export function clearingAt(market: MarketPrice, sizeSat: number): ClearingStats {
   const at = linePpmAt(market, sizeSat);

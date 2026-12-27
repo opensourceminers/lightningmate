@@ -32,6 +32,8 @@ import { useUi } from "./Overlay";
 import { WRITE_MODE_HINT, failedOfferWrite } from "../statusNotes";
 import { EligibilityCard, HowAmbossPicks, OfferPromiseNote, SellDiagnosticsCard } from "./MagmaSellInfo";
 import { InfoTip } from "./InfoTip";
+import { MarketChart } from "./MarketChart";
+import { LastOrders } from "./LastOrders";
 import {
   STANDARD_LEASE_BLOCKS,
   keepDisabledAction,
@@ -407,6 +409,9 @@ export function MarketSell() {
   const summary = rec ? sellSummary(rec, elig) : null;
   const a = rec?.analytics;
   const clearing = r0?.clearing ?? null;
+  const sales = rec?.sell.recentSales ?? [];
+  // Against your offer's price; without one, against the recommended.
+  const asked = mine ?? (r0 ? { feeRatePpm: r0.recommended.feeRatePpm, baseFeeSats: r0.recommended.baseFeeSat } : null);
   const leaseDays = r0 ? Math.round(r0.recommended.minBlockLength / 144) : null;
   const managedPrice = autoPriced(mine);
   /** The engine has a price for this offer (what the autopilot would give it). */
@@ -472,41 +477,57 @@ export function MarketSell() {
       </p>
 
       {a || r0 ? (
-        <div className="sell-stats">
+        <div className="strip sell-strip">
           {a ? (
-            <div className="an-card">
-              <span className="an-card-label">Seller score</span>
-              <span className="an-card-val">{a.mySellerScore != null ? a.mySellerScore.toFixed(1) : "—"}</span>
-              <span className="an-card-sub">
-                {a.filledOrdersAllTime} sold · {sats(a.netProfitSat)} sat net
-              </span>
-            </div>
+            <>
+              <div>
+                <span className="an-card-label">Sold so far</span>
+                <div className="an-card-val">
+                  {sats(a.netProfitSat)} <span className="offer-unit">sat net</span>
+                </div>
+                <div className="an-card-sub">
+                  {a.filledOrdersAllTime} {a.filledOrdersAllTime === 1 ? "channel" : "channels"} · {a.filledOrders30d} in 30 days
+                </div>
+              </div>
+              <div>
+                <span className="an-card-label">Seller score</span>
+                <div className="an-card-val">{a.mySellerScore != null ? a.mySellerScore.toFixed(1) : "—"}</div>
+                <div className="an-card-sub">Amboss’s rating of this node</div>
+              </div>
+            </>
           ) : null}
           {evPerYear !== null ? (
-            <div className="an-card" title="Expected sales a year (offers like yours) × what one sale nets at the recommended price">
-              <span className="an-card-label">Expected</span>
-              <span className={`an-card-val ${evPerYear > 0 ? "green" : ""}`}>≈ {sats(evPerYear)}</span>
-              <span className="an-card-sub">sat a year</span>
+            <div title="Expected sales a year (offers like yours) × what one sale nets at the recommended price">
+              <span className="an-card-label">Expected a year</span>
+              <div className="an-card-val">
+                ≈ {sats(evPerYear)} <span className="offer-unit">sat</span>
+              </div>
+              <div className="an-card-sub">{elig?.expectedSalesPerYear != null ? `about ${Math.round(elig.expectedSalesPerYear)} sales, offers like yours` : ""}</div>
             </div>
           ) : null}
           {r0 ? (
-            <div className={`an-card ${r0.economics.beatsRouting ? "good" : ""}`}>
+            <div>
               <span className="an-card-label">One sale nets</span>
-              <span className={`an-card-val ${r0.economics.beatsRouting ? "green" : ""}`}>{sats(r0.economics.netLeaseProfitSat)}</span>
-              <span className="an-card-sub">sat at the recommended price · {r0.economics.leaseApy}% a year</span>
+              <div className="an-card-val">
+                {sats(r0.economics.netLeaseProfitSat)} <span className="offer-unit">sat</span>
+              </div>
+              <div className="an-card-sub">after costs, at the recommended price</div>
             </div>
           ) : null}
           {rec ? (
-            <div className="an-card">
-              <span className="an-card-label">Routing earns</span>
-              <span className="an-card-val">{asPct(rec.sell.adjustedRoutingPpmPerYear)}</span>
-              <span className="an-card-sub">a year on capital</span>
+            <div>
+              <span className="an-card-label">Selling or routing</span>
+              <div className="an-card-val">
+                {r0 ? `${r0.economics.leaseApy}%` : "—"} <span className="offer-unit">against {asPct(rec.sell.adjustedRoutingPpmPerYear)}</span>
+              </div>
+              <div className="an-card-sub">a year on the coins used</div>
             </div>
           ) : null}
         </div>
       ) : null}
 
-      <div className={`sell-grid ${rec && r0 ? "two" : ""}`}>
+      <div className="sell-cols">
+        <div className="sell-col">
         <section className="panel sell-offers">
           <h2>{offers.length > 1 ? "Your offers" : "Your offer"}</h2>
           {offersRead && offersError ? (
@@ -632,10 +653,17 @@ export function MarketSell() {
             </button>
           ) : null}
         </section>
+      <section className="panel sell-check">
+        <EligibilityCard e={elig} busy={eligBusy} onRefresh={() => loadEligibility(true)} />
+        <SellDiagnosticsCard d={diag} onFix={(tab, sub) => goTo(tab, sub)} />
+        <HowAmbossPicks usdOrderSat={elig?.usdOrders?.minOrderSat ?? null} usdAtOwnPriceSat={elig?.usdOrders?.atOwnPriceSat ?? null} feeTiers={elig?.feeTiers ?? null} feeBps={feeBps} />
+      </section>
+        </div>
 
+        <div className="sell-col">
         {rec && r0 ? (
           <section className="panel sell-price">
-            <div className="sell-price-head">
+            <div className="sell-head">
               <h2>Price</h2>
               <span className={`feerec-state ${SELL_STATE_CLASS[r0.state]}`}>{SELL_STATE_LABEL[r0.state]}</span>
             </div>
@@ -666,16 +694,7 @@ export function MarketSell() {
                 </b>
               </div>
             </div>
-            {holdNote ? <p className="sell-note">{holdNote}</p> : null}
-            <div className="magma-price-meta muted">
-              {clearing
-                ? marketPriceLine(clearing, leaseDays)
-                : r0.state === "market_unknown"
-                  ? "too few sales and too few comparable offers to know the market: the price is held"
-                  : `too few sales to price from: priced against comparable listed offers (median ${r0.market.median} ppm)`}
-            </div>
-            {searchLine ? <p className="sell-note">{searchLine}</p> : null}
-            {(() => {
+            {sales.length >= 5 && asked ? <MarketChart sales={sales} you={asked} days={clearing?.windowDays ?? 30} /> : (() => {
               // What leases sold for; only without any sales what is listed.
               const m = clearing
                 ? { p10: clearing.p25Ppm, p25: clearing.p25Ppm, median: clearing.medianPpm, p75: clearing.p75Ppm }
@@ -706,27 +725,30 @@ export function MarketSell() {
                 </div>
               );
             })()}
-            <div className="magma-price-buttons">
+            <div className="price-points">
               {(
                 [
                   ["Lowest", r0.pricing.profitFloor, "60% of the market's price, or your profit floor where that is higher: the autopilot never asks less"],
                   ["Low", r0.pricing.fast, "the low quarter of what leases sold for, at least 5% under the market"],
-                  ["Market", r0.pricing.balanced, "just under the market's price (2%)"],
+                  ["Near market", r0.pricing.balanced, "just under the market's price (2%)"],
                   ["Premium", r0.pricing.premium, "what the dearest quarter of leases sold for"],
                 ] as [string, PricePoint, string][]
               ).map(([label, p, title]) => (
                 <button
                   key={label}
-                  className="row-btn"
+                  type="button"
+                  className="price-point"
                   disabled={managedPrice || noNewOffer}
                   title={noNewOffer ? NO_NEW_OFFER : `${title} — for a ${leaseDays}-day lease`}
                   onClick={() => applyPrice(p, r0.recommended.minBlockLength)}
                 >
-                  {label}
+                  <span>{label}</span>
+                  <b>{p.effectiveFeePpm.toLocaleString("en-US")} ppm</b>
                 </button>
               ))}
               <button
-                className="row-btn primary"
+                type="button"
+                className="price-point rec"
                 disabled={managedPrice || noNewOffer}
                 title={
                   mine
@@ -737,18 +759,30 @@ export function MarketSell() {
                 }
                 onClick={() => applyPrice(r0.recommended, r0.recommended.minBlockLength, true)}
               >
-                {mine ? "Apply recommended to my offer" : "Use recommended"}
+                <span>{managedPrice ? "Recommended" : "Use recommended"}</span>
+                <b>{r0.recommended.effectiveFeePpm.toLocaleString("en-US")} ppm</b>
               </button>
             </div>
-            {managedPrice && !failedOfferWrite(sync) ? (
-              <p className="magma-ap-note muted">
-                The autopilot prices this offer (Auto-price is on).{" "}
-                <button className="linklike" onClick={() => goTo("autopilot", "magma")}>
-                  Untick Auto-price
-                </button>{" "}
-                — or edit the offer to take it over — to price it by hand.
-              </p>
-            ) : null}
+            <ul className="sell-notes">
+              {searchLine ? <li>{searchLine}</li> : null}
+              {holdNote ? <li>{holdNote}</li> : null}
+              <li>
+                {clearing
+                  ? marketPriceLine(clearing, leaseDays)
+                  : r0.state === "market_unknown"
+                    ? "too few sales and too few comparable offers to know the market: the price is held"
+                    : `too few sales to price from: priced against comparable listed offers (median ${r0.market.median} ppm)`}
+              </li>
+              {managedPrice && !failedOfferWrite(sync) ? (
+                <li>
+                  The autopilot sets this price. To set it by hand,{" "}
+                  <button className="linklike" onClick={() => goTo("autopilot", "magma")}>
+                    untick Auto-price
+                  </button>{" "}
+                  or edit the offer.
+                </li>
+              ) : null}
+            </ul>
             {r0.warnings.length ? (
               <div className="magma-warns">
                 {r0.warnings.map((w, i) => (
@@ -807,6 +841,8 @@ export function MarketSell() {
             </div>
           </section>
         ) : null}
+        {offersRead ? <LastOrders onAll={() => goTo("market", "orders")} /> : null}
+        </div>
       </div>
 
       {formOpen ? (
@@ -845,12 +881,6 @@ export function MarketSell() {
       ) : null}
       {error ? <p className="banner error">{error}</p> : null}
       {recView.error ? <p className="banner error">{reportErrorText(recView)}</p> : null}
-
-      <section className="panel sell-check">
-        <EligibilityCard e={elig} busy={eligBusy} onRefresh={() => loadEligibility(true)} />
-        <SellDiagnosticsCard d={diag} onFix={(tab, sub) => goTo(tab, sub)} />
-        <HowAmbossPicks usdOrderSat={elig?.usdOrders?.minOrderSat ?? null} usdAtOwnPriceSat={elig?.usdOrders?.atOwnPriceSat ?? null} feeTiers={elig?.feeTiers ?? null} feeBps={feeBps} />
-      </section>
     </div>
   );
 }

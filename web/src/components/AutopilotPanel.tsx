@@ -717,6 +717,14 @@ export function AutopilotPanel({ initialSub }: { initialSub?: string }) {
             );
           })}
         </div>
+        {paused || allOff ? null : (
+          <div className="ap-pause-inline">
+            <button className="reset" disabled={busy || writeOff} onClick={() => void pauseAll()}>
+              Pause all
+            </button>
+            <InfoTip text={pauseHint(lspModeOn)} label="About pausing" />
+          </div>
+        )}
         {paused ? (
           <div className="ap-paused">
             ⏸ All automation paused {timeAgo(paused.at)} — {pausedText(lspModeOn)}. Magma orders already taken on are still
@@ -758,14 +766,6 @@ export function AutopilotPanel({ initialSub }: { initialSub?: string }) {
           <span className="ap-area-caret" aria-hidden="true">{sub === "history" ? "▾" : "▸"}</span>
         </div>
       </div>
-      {paused || allOff ? null : (
-        <div className="ap-pause-inline">
-          <button className="reset" disabled={busy || writeOff} onClick={() => void pauseAll()}>
-            ⏸ Pause all
-          </button>
-          <InfoTip text={pauseHint(lspModeOn)} label="About pausing" />
-        </div>
-      )}
 
       {sub !== null && sub !== "magma" && sub !== "rebalancing" ? null : (
       <section className="panel ap-limits">
@@ -801,8 +801,8 @@ export function AutopilotPanel({ initialSub }: { initialSub?: string }) {
           </div>
           {numInput("sellReserveSats", "Keep on chain (sat)")}
           {numFields(REB_NUM_FIELDS.filter((f) => f.key === "rebalanceDailyBudgetSats"))}
+          <div className="ap-limits-check">{noBudgetLimit}</div>
         </div>
-        <div className="ap-checks">{noBudgetLimit}</div>
         {sub === null ? unsavedBar : null}
       </section>
       )}

@@ -9,7 +9,9 @@ import "./helpers/browserGlobals";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { todoItems } from "../src/todoView";
+import { isNote, todoItems } from "../src/todoView";
+import { niceTop, runningTotals } from "../src/incomeChart";
+import { fiat } from "../src/format";
 import { activityTitle } from "../src/analyticsView";
 import { SETUP_GOALS, setupLines, setupPatch, setupProblem, withoutSelling, type SetupChoice } from "../src/setupView";
 import {
@@ -118,6 +120,39 @@ test("what is merely under way comes after what needs you; idle channels lead to
   // Can't be told: not said.
   assert.equal(todoItems(dash({ idleChannels: null }), [], NOW).todo.length, 0);
   assert.equal(todoItems(dash({ idleChannels: { count: 0, localSats: 0 } }), [], NOW).todo.length, 0);
+});
+
+test("a note about the node is a line of the list, not a bar above every page — a warning and what is acknowledged stay in the bar", () => {
+  const dead = {
+    level: "info" as const,
+    topic: "dead_capital" as const,
+    link: { tab: "channels", sub: "close", label: "Channels to close" },
+    message: "2 channels have routed nothing in 60 days — 5,000,000 sat of yours earn nothing there. Closed and sold on Magma, they would bring about 9,000 sat per 30-day lease after all costs, each time buyers take them. LightningMate doesn't close channels by itself.",
+  };
+  const warn = { level: "warn" as const, message: "1 channel offline" };
+  const toAck = { level: "info" as const, id: "x", message: "An order was refunded" };
+  assert.deepEqual([dead, warn, toAck].map(isNote), [true, false, false]);
+  const { todo } = todoItems(dash({ idleChannels: { count: 2, localSats: 5_000_000 } }), [], NOW, [warn, dead, toAck]);
+  // One line for the idle coins: the note's, not the dashboard's own beside it.
+  assert.deepEqual(todo, [
+    {
+      key: "note-dead_capital",
+      text: "2 channels have routed nothing in 60 days — 5,000,000 sat of yours earn nothing there.",
+      more: "Closed and sold on Magma, they would bring about 9,000 sat per 30-day lease after all costs, each time buyers take them. LightningMate doesn't close channels by itself.",
+      warn: false,
+      tab: "channels",
+      sub: "close",
+    },
+  ]);
+  // Another note doesn't take the idle line away.
+  assert.deepEqual(todoItems(dash({ idleChannels: { count: 2, localSats: 5_000_000 } }), [], NOW, [{ level: "info", message: "A node update is out." }]).todo.map((t) => t.key), ["note-0", "idle"]);
+});
+
+test("the income chart adds routing and leases up from 0, on a scale whose half is round too; a loss reads −$1.06", () => {
+  assert.deepEqual(runningTotals([{ routingSats: 100, leaseSats: 0 }, { routingSats: 50, leaseSats: 3_492 }]), { routing: [0, 100, 150], all: [0, 100, 3_642] });
+  assert.deepEqual(runningTotals([]), { routing: [0], all: [0] });
+  assert.deepEqual([8_568, 10_000, 10_001, 3, 1, 0, 350_000].map(niceTop), [10_000, 10_000, 20_000, 4, 2, 1, 400_000]);
+  assert.equal(fiat(-1_420, 75_000, "usd"), fiat(1_420, 75_000, "usd")!.replace(/^/, "−"));
 });
 
 const base: AutopilotConfig = {

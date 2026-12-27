@@ -235,7 +235,7 @@ export function CloseCandidatesPanel() {
       ) : null}
 
       {data?.protected.some((p) => p.lease) ? (
-        <details className="ap-customize">
+        <details className="fold">
           <summary>Leased — not suggested until the lease ends ({data.protected.filter((p) => p.lease).length})</summary>
           <ul className="close-aside">
             {data.protected

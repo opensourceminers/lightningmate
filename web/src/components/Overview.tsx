@@ -1,108 +1,54 @@
 import { api } from "../api";
 import type { ActivityItem, ChannelView, DashboardData, DecisionArea, NodeSummary, PriceInfo } from "../types";
-import { fiat, sats, satsCompact, timeAgo } from "../format";
+import { sats, satsCompact, timeAgo } from "../format";
 import { usePolledData } from "../usePolledData";
-import { AREA_LABEL, STATE_CHIP, autopilotTileFoot } from "../autopilotView";
+import { STATE_CHIP, autopilotTileFoot, shortStatus } from "../autopilotView";
 import { openNode } from "../nodeNav";
 import { todoItems } from "../todoView";
 import { Fold } from "./Fold";
-import { InfoTip } from "./InfoTip";
 import { SetupWizard } from "./SetupWizard";
 import { SummaryBar } from "./SummaryBar";
 import { HealthScore } from "./HealthScore";
 import { PnlOverview } from "./PnlOverview";
 import { LiquidityMap } from "./LiquidityMap";
-import { Sparkline } from "./Sparkline";
+import { SellingTile } from "./SellingTile";
 import { TopChannelsTile } from "./TopChannelsTile";
-import { leaseBenchmarkLine } from "../magmaView";
-import { pctFromPpm } from "../yieldView";
-import { activitySub, activityTitle, foldActivity, noForwardsIn7d, rollingForwardsLine } from "../analyticsView";
+import { activitySub, activityTitle, foldActivity } from "../analyticsView";
 import { SuggestedPeersTile } from "./SuggestedPeersTile";
 
 function signed(value: number): string {
   return `${value < 0 ? "−" : "+"}${sats(Math.abs(value))}`;
 }
 
-function KpiRow({ d, price }: { d: DashboardData; price?: PriceInfo | null }) {
-  const earnedFiat = price ? fiat(d.earnedSats, price.btcPrice, price.currency) : null;
-  // D12: what leasing on Magma would earn THIS node, live — or that it can't
-  // sell there yet. Never a constant.
-  const bench = leaseBenchmarkLine(d.leaseBenchmark);
-  // Routing-alive signal: a collapse shows up immediately as 24h/7d going to
-  // zero — rolling windows from the server, not the sparkline's last
-  // (partial, calendar) days: at 02:30 "in 24h" was half an hour.
-  const quiet = noForwardsIn7d(d);
+/** Rows the activity feed shows. */
+const ACTIVITY_ROWS = 7;
+
+/** "Routed · A → B": what it was quieter than between whom. */
+function ActivityName({ text }: { text: string }) {
+  const cut = text.indexOf(" · ");
+  if (cut < 0) return <>{text}</>;
   return (
-    <div className="kpi-row">
-      <div className="kpi">
-        <div className="kpi-label">Earned · {d.windowDays}d</div>
-        <div className="kpi-value">{sats(d.earnedSats)} <span className="kpi-unit">sat</span></div>
-        <div className="kpi-sub">{earnedFiat ?? " "}</div>
-        <div className="kpi-spark"><Sparkline data={d.feesSpark} width={150} height={30} color="var(--green)" /></div>
-      </div>
-      <div className="kpi">
-        <div className="kpi-label">Forwards · {d.windowDays}d</div>
-        <div className="kpi-value">
-          {d.forwardCount}
-          {d.forwardsComplete === false ? "+" : ""}
-        </div>
-        <div
-          className={`kpi-sub ${quiet ? "kpi-alert" : ""}`}
-          title={
-            d.forwardsComplete === false
-              ? `LND holds more forwards in this window than are read (${d.forwardCount.toLocaleString("en-US")}). It hands them over oldest first, so the newest are the ones missing — the window's totals read low too.`
-              : undefined
-          }
-        >
-          {rollingForwardsLine(d)}
-        </div>
-        <div className="kpi-spark"><Sparkline data={d.forwardsSpark} width={150} height={30} /></div>
-      </div>
-      <div className="kpi">
-        <div className="kpi-label">Routed · {d.windowDays}d</div>
-        <div className="kpi-value">{satsCompact(d.routedSats)} <span className="kpi-unit">sat</span></div>
-        <div className="kpi-sub">volume forwarded</div>
-        <div className="kpi-spark"><Sparkline data={d.routedSpark} width={150} height={30} /></div>
-      </div>
-      <div className="kpi">
-        <div className="kpi-label">Yield · {d.windowDays}d</div>
-        <div className="kpi-value" title={`${d.yieldPpmYear.toLocaleString()} ppm/yr`}>
-          {pctFromPpm(d.yieldPpmYear)} <span className="kpi-unit">%/yr (gross)</span>
-        </div>
-        <div className="kpi-sub">
-          {d.ownCapitalSats !== undefined ? `on your ${satsCompact(d.ownCapitalSats)} sat in channels` : "on capital"}
-          {d.netYieldPpmYear !== undefined && d.rebalanceFeesSats ? ` · ${pctFromPpm(d.netYieldPpmYear)}% after rebalancing` : ""}
-        </div>
-        {bench ? (
-          <div className="kpi-sub kpi-bench">
-            {bench}
-            {d.leaseBenchmark?.text && d.leaseBenchmark.text !== bench ? <InfoTip text={d.leaseBenchmark.text} label="About this comparison" /> : null}
-          </div>
-        ) : null}
-      </div>
-    </div>
+    <>
+      <span className="feed-kind">{text.slice(0, cut)}</span> {text.slice(cut + 3)}
+    </>
   );
 }
-
-
-/** Rows the activity feed shows: two columns of five on a wide screen. */
-const ACTIVITY_ROWS = 10;
 
 function RecentActivity({ items }: { items: ActivityItem[] }) {
   const rows = foldActivity(items, ACTIVITY_ROWS);
   return (
-    <section className="panel">
+    <section className="panel mini ov-activity">
+      <div className="panel-head"><h2>Recent activity</h2></div>
       {rows.length === 0 ? (
         <p className="muted empty">Nothing yet — forwards and payments will show here.</p>
       ) : (
-        // Newest first, down the left column, then the right one.
-        <div className="feed cols" style={{ gridTemplateRows: `repeat(${Math.ceil(rows.length / 2)}, auto)` }}>
+        <div className="feed">
           {rows.map((a, i) => (
             <div className="feed-row" key={`${a.at}-${i}`}>
               <span className={`feed-dot k-${a.kind}`} />
               <div className="feed-main">
                 <span className="feed-title">
-                  {activityTitle(a)}
+                  <ActivityName text={activityTitle(a)} />
                   {a.count > 1 ? <span className="feed-count"> ×{a.count}</span> : null}
                 </span>
                 <span className="feed-sub">{activitySub(a, satsCompact)}</span>
@@ -130,9 +76,10 @@ function WhatNeedsYou({
   channels?: ChannelView[] | null;
   onNavigate?: (tab: string, sub?: string) => void;
 }) {
-  const { todo, footnote } = todoItems(d, channels);
-  // An alert stands above the page (AlertsBar): no all-clear beneath it.
+  // A warning stands above the page (AlertsBar): no all-clear beneath it.
+  // The notes are lines of this list.
   const alerts = usePolledData(api.alerts, 60_000).data ?? [];
+  const { todo } = todoItems(d, channels, Date.now(), alerts);
   return (
     <section className="panel todo">
       {todo.length === 0 ? (
@@ -156,17 +103,21 @@ function WhatNeedsYou({
                     else if (it.tab) onNavigate?.(it.tab, it.sub);
                   }}
                 >
-                  <span>{it.text}</span>
-                  <span className="go" aria-hidden>
-                    ↗
+                  <span>
+                    {it.text}
+                    {it.more ? <small>{it.more}</small> : null}
                   </span>
+                  {it.node || it.tab ? (
+                    <span className="go" aria-hidden>
+                      ↗
+                    </span>
+                  ) : null}
                 </button>
               </li>
             ))}
           </ul>
         </>
       )}
-      {footnote ? <p className="muted small todo-foot">{footnote}</p> : null}
     </section>
   );
 }
@@ -179,14 +130,20 @@ export function dashStaleText(error: string, updatedAt: number | null): string {
     : `Couldn't load the overview's figures (${error}).`;
 }
 
-function ApBadge({ on }: { on: boolean }) {
-  return <span className={`ap-badge ${on ? "on" : "off"}`}>{on ? "ON" : "OFF"}</span>;
+/** What the last run did, for the tile that is called Autopilot already.
+ *  (A run that failed is a line of the list above it instead.) */
+export function lastRunNews(d: DashboardData): string | null {
+  const news = todoItems(d, null).footnote?.replace(/^Autopilot /, "") ?? null;
+  return news && news.charAt(0).toUpperCase() + news.slice(1);
 }
+
+/** The areas by the names the Autopilot tab gives them. */
+const TILE_LABEL: Partial<Record<DecisionArea, string>> = { fees: "Fees", rebalance: "Rebalancing", channels: "New channels", magma: "Selling" };
 
 /** The Autopilot tile: each area on or off and, compactly, what it last
  *  decided (D16) — "waiting", "deferred", "blocked" in words, not only a
  *  badge; the full reason is one click away on the Autopilot tab. */
-function AutopilotStatus({ a, onOpen }: { a: DashboardData["autopilot"]; onOpen?: () => void }) {
+function AutopilotStatus({ a, lastRun, onOpen }: { a: DashboardData["autopilot"]; lastRun: string | null; onOpen?: () => void }) {
   const rows: [DecisionArea, boolean][] = [
     ["fees", a.fees],
     ["rebalance", a.rebalance],
@@ -211,17 +168,16 @@ function AutopilotStatus({ a, onOpen }: { a: DashboardData["autopilot"]; onOpen?
           const chip = s && s.state !== "off" ? STATE_CHIP[s.state] : null;
           return (
             <div className="ap-row" key={area}>
-              <span>{AREA_LABEL[area]}</span>
+              <span>{TILE_LABEL[area]}</span>
               <span className="ap-row-state">
-                {chip ? <span className={`ap-state t-${chip.tone}`}>{chip.label}</span> : null}
-                <ApBadge on={on} />
+                {chip ? <span className={`ap-state t-${chip.tone}`}>{chip.label}</span> : <span className={`ap-badge ${on ? "on" : "off"}`}>{on ? "on" : "off"}</span>}
               </span>
-              {s && s.state !== "off" && s.state !== "idle" && s.state !== "not_run" ? <span className="ap-row-why">{s.text}</span> : null}
+              {s && s.state !== "off" && s.state !== "idle" && s.state !== "not_run" ? <span className="ap-row-why">{shortStatus(s.text)}</span> : null}
             </div>
           );
         })}
       </div>
-      <div className="ap-foot">{autopilotTileFoot(a)}</div>
+      <div className="ap-foot">{lastRun ?? autopilotTileFoot(a)}</div>
     </section>
   );
 }
@@ -254,27 +210,25 @@ export function Overview({
           </button>
         </p>
       ) : null}
-      <div className="hero-row">
-        <HealthScore />
-        <PnlOverview price={price} />
+      {/* What it earns, large; beside it what needs someone and what runs by
+          itself. Then the business in three tiles, selling first. */}
+      <div className="ov-main">
+        <PnlOverview price={price} d={dash} />
+        <div className="ov-side">
+          {dash ? <WhatNeedsYou d={dash} channels={channels} onNavigate={onNavigate} /> : null}
+          {dash ? <AutopilotStatus a={dash.autopilot} lastRun={lastRunNews(dash)} onOpen={() => onNavigate?.("autopilot")} /> : null}
+        </div>
       </div>
-      {dash ? <WhatNeedsYou d={dash} channels={channels} onNavigate={onNavigate} /> : null}
-      {dash ? <KpiRow d={dash} price={price} /> : null}
+      <div className="ov-tiles">
+        <SellingTile onOpen={() => onNavigate?.("market", "sell")} />
+        <TopChannelsTile onOpen={() => onNavigate?.("analytics", "pnl")} />
+        <HealthScore />
+      </div>
       {dash ? (
-        <>
-          {/* Three tiles side by side, the same height — the autopilot's status
-              first; the activity feed below, across the full width. (Before, a
-              tall feed of +1 sat forwards ran beside the three tiles stacked
-              in one column, the autopilot's at the bottom.) */}
-          <div className="tile-row">
-            <AutopilotStatus a={dash.autopilot} onOpen={() => onNavigate?.("autopilot")} />
-            <TopChannelsTile onOpen={() => onNavigate?.("analytics", "pnl")} />
-            <SuggestedPeersTile onOpen={() => onNavigate?.("channels", "open")} />
-          </div>
-          <Fold id="ov-activity" title="Recent activity" defaultOpen>
-            <RecentActivity items={dash.activity} />
-          </Fold>
-        </>
+        <div className="ov-main">
+          <RecentActivity items={dash.activity} />
+          <SuggestedPeersTile onOpen={() => onNavigate?.("channels", "open")} />
+        </div>
       ) : null}
       {channels ? (
         <Fold id="ov-map" title="Liquidity map">

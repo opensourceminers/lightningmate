@@ -86,7 +86,9 @@ export function areaStatusView(s: AreaStatus | undefined, nowMs = Date.now()): S
 /** A decision in a row's few words: its first clause, without an offer's id
  *  (the whole text is on the area's details). */
 export function shortStatus(text: string): string {
-  const first = text.split(/ — | · (?=[a-zA-Z])/)[0].replace(/\b[0-9a-z-]{4,}…\s*/gi, "").replace(/, nothing to change$/, "").trim();
+  let first = text.split(/ — | · (?=[a-zA-Z])|; /)[0].replace(/\b[0-9a-z-]{4,}…\s*/gi, "").replace(/, nothing to change$/, "").replace(/\s+([:,])/g, "$1").replace(/\s*\([^)]*$/, "").trim();
+  // What stands in brackets at the end goes before anything is cut off.
+  if (first.length > 110) first = first.replace(/\s*\([^()]*\)$/, "");
   const cut = first.length > 110 ? `${first.slice(0, 109).trimEnd()}…` : first;
   return cut.charAt(0).toUpperCase() + cut.slice(1);
 }

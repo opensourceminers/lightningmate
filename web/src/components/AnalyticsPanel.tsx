@@ -131,7 +131,7 @@ export function ChannelProfitability({ rows }: { rows: ChannelPnlRow[] }) {
                 <td className="num">{r.routedOutSats ? satsCompact(r.routedOutSats) : "—"}</td>
                 <td className="num green">{r.feesEarnedSats ? sats(r.feesEarnedSats) : "—"}</td>
                 <td className="num muted">{r.assistedSats ? `+${sats(r.assistedSats)}` : "—"}</td>
-                <td className="num cost">{r.rebalanceCostSats ? `−${sats(r.rebalanceCostSats)}` : "—"}</td>
+                <td className={`num ${r.rebalanceCostSats ? "cost" : "muted"}`}>{r.rebalanceCostSats ? `−${sats(r.rebalanceCostSats)}` : "—"}</td>
                 <td
                   className={`num net ${r.netSats >= 0 ? "green" : "cost"}`}
                   title={`earned − rebalancing; with what it brought in: ${r.contributionSats >= 0 ? "+" : "−"}${sats(Math.abs(r.contributionSats))}`}

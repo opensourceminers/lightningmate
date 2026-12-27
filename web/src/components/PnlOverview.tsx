@@ -1,9 +1,13 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
-import type { PnlSummary, PriceInfo } from "../types";
-import { fiat, sats } from "../format";
+import type { DashboardData, PnlSummary, PriceInfo } from "../types";
+import { fiat, sats, satsCompact } from "../format";
 import { useCountUp } from "../useCountUp";
-import { pnlCostParts, pnlSpendLines } from "../analyticsView";
+import { noForwardsIn7d, pnlCostParts, pnlSpendLines, rollingForwardsLine } from "../analyticsView";
+import { leaseBenchmarkLine } from "../magmaView";
+import { pctFromPpm } from "../yieldView";
+import { IncomeChart } from "./IncomeChart";
+import { InfoTip } from "./InfoTip";
 import { Skeleton } from "./Skeleton";
 
 const WINDOWS: { label: string; days: number }[] = [
@@ -15,7 +19,9 @@ const WINDOWS: { label: string; days: number }[] = [
 
 const signed = (v: number): string => (v < 0 ? `−${sats(Math.abs(v))}` : `+${sats(v)}`);
 
-export function PnlOverview({ price }: { price?: PriceInfo | null }) {
+/** What the node earns: the net, the income over time, and what it is made
+ *  of — routing, leases sold, every cost, and the yield on the coins in it. */
+export function PnlOverview({ price, d }: { price?: PriceInfo | null; d?: DashboardData | null }) {
   const [days, setDays] = useState(30);
   const [data, setData] = useState<PnlSummary | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -34,31 +40,29 @@ export function PnlOverview({ price }: { price?: PriceInfo | null }) {
   const net = data?.netProfitSats ?? 0;
   const animatedNet = useCountUp(net);
 
-  const routing = data?.routingRevenueSats ?? 0;
-  const magma = data?.magmaRevenueSats ?? 0;
-  const revenue = routing + magma;
   // Every cost the window had: opens, rebalancing (every tool's), closes
   // (worked out from the transactions — they read 0 for every node),
   // inbound bought on Magma and the service fee.
   const costParts = data ? pnlCostParts(data) : [];
+  const paid = costParts.filter((c) => c.sats > 0);
   const totalCost = data?.totalCostSats ?? 0;
-  const max = Math.max(1, revenue, totalCost);
-  const pct = (v: number) => `${(v / max) * 100}%`;
-  const margin = revenue > 0 ? Math.round((net / revenue) * 100) : null;
-  const winLabel = data ? (data.windowDays >= 36_500 ? "all time" : `${data.windowDays}d`) : "";
+  const closes = costParts.find((c) => c.key === "close");
+  const costNotes = data ? [...costParts.map((c) => `${c.label}: ${sats(c.sats)} sat${c.note ? ` (${c.note})` : ""}.`), ...pnlSpendLines(data).map((l) => `${l}.`), ...(data.notes ?? []).map((n) => `${n}.`)] : [];
+  const winLabel = data ? (data.windowDays >= 36_500 ? "all time" : `${data.windowDays} days`) : "";
   const netFiat = data && price ? fiat(net, price.btcPrice, price.currency) : null;
+  // What leasing on Magma would earn THIS node, live — or that it can't sell
+  // there yet (D12). Never a constant.
+  const bench = d ? leaseBenchmarkLine(d.leaseBenchmark) : null;
+  // Routing alive? A collapse shows at once as 24h/7d going to zero.
+  const quiet = d ? noForwardsIn7d(d) : false;
 
   return (
-    <section className="pnl">
-      <div className="pnl-head">
-        <h3>Profit &amp; Loss</h3>
-        <div className="pnl-windows">
+    <section className="panel pnl">
+      <div className="panel-head">
+        <h2>Earnings</h2>
+        <div className="seg">
           {WINDOWS.map((w) => (
-            <button
-              key={w.days}
-              className={`pnl-win ${days === w.days ? "active" : ""}`}
-              onClick={() => setDays(w.days)}
-            >
+            <button key={w.days} className={`seg-btn ${days === w.days ? "active" : ""}`} onClick={() => setDays(w.days)}>
               {w.label}
             </button>
           ))}
@@ -69,98 +73,92 @@ export function PnlOverview({ price }: { price?: PriceInfo | null }) {
 
       {data ? (
         <>
-          <div className="pnl-hero">
-            <div className="pnl-hero-left">
-              <div className="pnl-net-label">Net profit · {winLabel}</div>
-              <div className={`pnl-net-value ${net >= 0 ? "pos" : "neg"}`}>
-                {signed(Math.round(animatedNet))} <span className="pnl-unit">sat</span>
-              </div>
-              {netFiat ? <div className="pnl-net-fiat">≈ {netFiat}</div> : null}
+          <div className="pnl-top">
+            <div className={`pnl-net-value ${net >= 0 ? "pos" : "neg"}`}>
+              {signed(Math.round(animatedNet))} <span className="pnl-unit">sat</span>
             </div>
-            <div className="pnl-hero-right">
-              {margin !== null ? (
-                <span className={`pnl-margin ${net >= 0 ? "pos" : "neg"}`}>
-                  {margin >= 0 ? "+" : "−"}
-                  {Math.abs(margin)}% margin
-                </span>
-              ) : null}
-              <span className="pnl-meta">{data.forwardCount} forwards</span>
-              <span className="pnl-meta">{data.rebalanceCount} rebalances</span>
-              <span className="pnl-meta">{data.channelCloseCount ?? 0} closes</span>
-            </div>
+            <span className="muted">
+              net, {winLabel}
+              {netFiat ? ` · ≈ ${netFiat}` : ""}
+            </span>
           </div>
 
-          <div className="pnl-bars">
-            <div className="pnl-bar-row">
-              <span className="pnl-bar-tag">Revenue</span>
-              <div className="pnl-track">
-                <div className="pnl-seg rev" style={{ width: pct(routing) }} title={`Routing · ${sats(routing)} sat`} />
-                <div className="pnl-seg rev-magma" style={{ width: pct(magma) }} title={`Magma leases · ${sats(magma)} sat`} />
-              </div>
-              <span className="pnl-bar-val rev">{signed(revenue)}</span>
-            </div>
-            <div className="pnl-bar-row">
-              <span className="pnl-bar-tag">Costs</span>
-              <div className="pnl-track">
-                {costParts.map((c) => (
-                  <div
-                    key={c.key}
-                    className={`pnl-seg ${c.cls}`}
-                    style={{ width: pct(c.sats) }}
-                    title={`${c.label} · ${sats(c.sats)} sat${c.note ? ` · ${c.note}` : ""}`}
-                  />
-                ))}
-              </div>
-              <span className="pnl-bar-val cost">{totalCost > 0 ? `−${sats(totalCost)}` : "0"}</span>
-            </div>
-          </div>
+          <IncomeChart spans={data.income ?? []} />
 
-          <div className="pnl-legend">
-            <span className="pnl-leg"><i className="pnl-d rev" />Routing<b>{sats(routing)}</b></span>
-            {magma > 0 ? <span className="pnl-leg"><i className="pnl-d rev-magma" />Leases<b>{sats(magma)}</b></span> : null}
-            {costParts.map((c) => (
-              <span className="pnl-leg" key={c.key} title={c.note}>
-                <i className={`pnl-d ${c.cls}`} />
-                {c.label}
-                <b>{sats(c.sats)}</b>
-                {c.key === "close" && c.note ? <small>{c.note}</small> : null}
+          <div className="strip pnl-facts">
+            <div>
+              <span className="an-card-label">
+                <i className="pnl-d rev" />
+                Routing
               </span>
-            ))}
+              <div className="an-card-val">
+                {sats(data.routingRevenueSats)} <span className="offer-unit">sat</span>
+              </div>
+              <div className="an-card-sub">
+                {data.forwardCount.toLocaleString("en-US")} forwards · {satsCompact(data.routedSats ?? 0)} sat
+              </div>
+              {d ? <div className={`an-card-sub ${quiet ? "kpi-alert" : ""}`}>{rollingForwardsLine(d)}</div> : null}
+            </div>
+            <div>
+              <span className="an-card-label">
+                <i className="pnl-d rev-magma" />
+                Leases sold
+              </span>
+              <div className="an-card-val">
+                {sats(data.magmaRevenueSats)} <span className="offer-unit">sat</span>
+              </div>
+              <div className="an-card-sub">
+                {data.magmaSaleCount} {data.magmaSaleCount === 1 ? "channel" : "channels"}
+              </div>
+            </div>
+            <div>
+              <span className="an-card-label">
+                Costs
+                {costNotes.length ? (
+                  <InfoTip label="What the costs are">
+                    {costNotes.map((n) => (
+                      <span className="info-line" key={n}>
+                        {n}
+                      </span>
+                    ))}
+                  </InfoTip>
+                ) : null}
+              </span>
+              <div className="an-card-val">
+                {totalCost > 0 ? `−${sats(totalCost)}` : "0"} <span className="offer-unit">sat</span>
+              </div>
+              <div className="an-card-sub">{paid.length ? paid.map((c) => `${c.label} ${sats(c.sats)}`).join(" · ") : "no opens or rebalancing"}</div>
+              {data.channelCloseUnknownCount && closes?.note ? <div className="an-card-sub">{closes.note}</div> : null}
+            </div>
+            {d ? (
+              <div title={`Fees of the last ${d.windowDays} days, for a year, before costs: ${d.yieldPpmYear.toLocaleString("en-US")} ppm`}>
+                <span className="an-card-label">
+                  Routing yield
+                  {d.leaseBenchmark?.text ? <InfoTip text={d.leaseBenchmark.text} label="About this comparison" /> : null}
+                </span>
+                <div className="an-card-val">
+                  {pctFromPpm(d.yieldPpmYear)} <span className="offer-unit">% a year</span>
+                </div>
+                <div className="an-card-sub">
+                  on {satsCompact(d.ownCapitalSats)} sat in channels
+                  {d.netYieldPpmYear !== undefined && d.rebalanceFeesSats ? ` · ${pctFromPpm(d.netYieldPpmYear)}% after rebalancing` : ""}
+                </div>
+                {d.leaseBenchmark?.status === "eligible" && d.leaseBenchmark.aprPct !== null ? (
+                  <div className="an-card-sub">a Magma lease: ≈ {d.leaseBenchmark.aprPct}%</div>
+                ) : bench ? (
+                  <div className="an-card-sub">{bench}</div>
+                ) : null}
+              </div>
+            ) : null}
           </div>
-
-          {pnlSpendLines(data).map((line) => (
-            <p className="pnl-foot muted" key={line}>
-              {line}
-            </p>
-          ))}
-          {(data.notes ?? []).map((n) => (
-            <p className="pnl-foot muted" key={n}>
-              {n}
-            </p>
-          ))}
         </>
       ) : error ? null : (
         <>
-          <div className="pnl-hero">
-            <div className="pnl-hero-left">
-              <Skeleton width={90} height={11} />
-              <div style={{ height: 8 }} />
-              <Skeleton width={170} height={32} />
-              <div style={{ height: 8 }} />
-              <Skeleton width={110} height={11} />
-            </div>
-          </div>
-          <div className="pnl-bars">
-            {Array.from({ length: 2 }).map((_, i) => (
-              <div className="pnl-bar-row" key={i}>
-                <Skeleton width={56} height={11} />
-                <div style={{ flex: 1 }}>
-                  <Skeleton height={9} radius={6} />
-                </div>
-                <Skeleton width={60} height={11} />
-              </div>
-            ))}
-          </div>
+          <Skeleton width={170} height={32} />
+          <div style={{ height: 16 }} />
+          <Skeleton height={150} radius={6} />
+          <div style={{ height: 16 }} />
+          <Skeleton height={70} radius={6} />
         </>
       )}
     </section>

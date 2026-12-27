@@ -233,6 +233,8 @@ const pnl = (o: Partial<PnlSummary> = {}): PnlSummary => ({
   windowDays: 30,
   routingRevenueSats: 0,
   forwardCount: 0,
+  routedSats: 0,
+  income: [],
   magmaRevenueSats: 0,
   magmaSaleCount: 0,
   rebalanceCostSats: 0,

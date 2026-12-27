@@ -1,5 +1,6 @@
 import { api } from "../api";
 import { topChannelValue, topChannelsState } from "../analyticsView";
+import { sats } from "../format";
 import { usePolledData } from "../usePolledData";
 import { Sparkline } from "./Sparkline";
 
@@ -22,9 +23,7 @@ export function TopChannelsTile({ onOpen }: { onOpen?: () => void }) {
     >
       <div className="panel-head">
         <h2>Top channels</h2>
-        <span className="mini-tag" title="Fees earned on forwards out of the channel, plus those of forwards that came in through it">
-          30d · earned + brought in
-        </span>
+        <span className="mini-tag">30 days</span>
         <span className="tile-go" aria-hidden>↗</span>
       </div>
       {view.kind === "loading" ? (
@@ -38,6 +37,13 @@ export function TopChannelsTile({ onOpen }: { onOpen?: () => void }) {
             <p className="muted empty">No routing fees yet.</p>
           ) : (
             <div className="top-list">
+              <div className="top-row top-names">
+                <span />
+                <span>Channel</span>
+                <span />
+                <span title="Fees earned on forwards out of the channel">Earned</span>
+                <span title="Fees of forwards that came in through it">Brought in</span>
+              </div>
               {view.rows.map((r, i) => {
                 const v = topChannelValue(r);
                 return (
@@ -47,10 +53,8 @@ export function TopChannelsTile({ onOpen }: { onOpen?: () => void }) {
                     <span className="top-spark">
                       <Sparkline data={r.spark} width={46} height={16} color="var(--green)" />
                     </span>
-                    <span className="top-val">
-                      {v.earned} <span className="top-unit">sat</span>
-                      {v.assisted ? <span className="top-unit"> {v.assisted}</span> : null}
-                    </span>
+                    <span className="top-val">{v.earned}</span>
+                    <span className="top-in">{r.inboundFeesSats ? `+${sats(r.inboundFeesSats)}` : "—"}</span>
                   </div>
                 );
               })}

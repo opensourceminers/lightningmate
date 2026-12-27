@@ -14,7 +14,7 @@ function Stat({ label, value, sub, dot, big }: { label: string; value: string; s
       <div className="stat-value">
         {value} <span className="stat-unit">sat</span>
       </div>
-      <div className="stat-sub">{sub ?? " "}</div>
+      {sub ? <div className="stat-sub">{sub}</div> : null}
     </div>
   );
 }
@@ -63,33 +63,34 @@ export function SummaryBar({ node, price }: { node: NodeSummary; price?: PriceIn
             <b>{node.peersCount}</b> peers
           </span>
           <span className={`chip sync ${node.syncedToChain ? "ok" : "warn"}`}>
-            {node.syncedToChain ? "● synced" : "○ syncing"} · {node.blockHeight.toLocaleString("en-US")}
+            <i className="sync-dot" aria-hidden />
+            {node.syncedToChain ? "synced" : "syncing"} · {node.blockHeight.toLocaleString("en-US")}
           </span>
         </div>
       </div>
 
-      <div className="stats">
+      <div className="stats sum-stats">
         <Stat big label="Your balance" value={sats(own)} sub={inFiat(own)} />
-        <Stat dot="out" label="You can send" value={sats(balances.localSats)} sub={inFiat(balances.localSats)} />
-        <Stat dot="in" label="You can receive" value={sats(balances.inboundSats)} sub={inFiat(balances.inboundSats)} />
+        <div className="stat sum-channels">
+          <div className="sum-sides">
+            <Stat dot="out" label="You can send" value={sats(balances.localSats)} />
+            <Stat dot="in" label="You can receive" value={sats(balances.inboundSats)} />
+          </div>
+          <div className="liq-bar" title={`${outboundPct.toFixed(0)}% on your side · ${inboundPct.toFixed(0)}% on theirs`}>
+            <div className="liq-out" style={{ width: `${outboundPct}%` }} />
+            <div className="liq-in" />
+          </div>
+          <div className="liq-labels">
+            <span>{[inFiat(balances.localSats), `${Math.round(outboundPct)}%`].filter(Boolean).join(" · ")}</span>
+            <span className={`liq-balance s-${skew <= 10 ? "good" : skew <= 25 ? "ok" : "warn"}`}>{balanceLabel}</span>
+            <span>{[`${Math.round(inboundPct)}%`, inFiat(balances.inboundSats)].filter(Boolean).join(" · ")}</span>
+          </div>
+        </div>
         <Stat
           label="On-chain wallet"
           value={sats(balances.onchainConfirmedSats)}
           sub={balances.onchainPendingSats ? `+${sats(balances.onchainPendingSats)} pending` : inFiat(balances.onchainConfirmedSats)}
         />
-      </div>
-
-      <div className="liquidity">
-        <div className="liq-bar" title={`${outboundPct.toFixed(0)}% on your side · ${inboundPct.toFixed(0)}% on theirs`}>
-          <div className="liq-out" style={{ width: `${outboundPct}%` }} />
-          <div className="liq-in" />
-          <span className="liq-mid" />
-        </div>
-        <div className="liq-labels">
-          <span>{Math.round(outboundPct)}% your side</span>
-          <span className={`liq-balance s-${skew <= 10 ? "good" : skew <= 25 ? "ok" : "warn"}`}>{balanceLabel}</span>
-          <span>{Math.round(inboundPct)}% their side</span>
-        </div>
       </div>
     </section>
   );
