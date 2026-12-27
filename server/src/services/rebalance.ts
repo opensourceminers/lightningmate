@@ -2,6 +2,7 @@ import {
   cancelHodlInvoice,
   createInvoice,
   getFeeRates,
+  getInvoice,
   getPayment,
   getRouteToDestination,
   getWalletInfo,
@@ -351,11 +352,35 @@ export interface PeerChannelBefore {
   ppm?: number;
 }
 
-/** A path of a paid payment as LND reports it (payViaPaymentDetails,
- *  getPayment): its last hop is the channel it arrived on. */
+/** A path of a paid payment as LND reports it (payViaPaymentRequest,
+ *  getPayment): its last hop is the channel the route was made for. The peer
+ *  may have forwarded it over another of its channels with us — see
+ *  arrivalPaths. */
 export interface PaidPath {
   hops?: readonly { channel?: string; forward?: number }[];
   tokens?: number;
+}
+
+/** How long the executor waits for LND to say where a paid refill arrived
+ *  (exported for tests). */
+export const ARRIVAL_READ = { waitMs: 5_000 };
+
+/**
+ * The paths of a paid refill with the channels it really arrived on, as our
+ * own invoice's HTLCs say. The payment's route only says which channel it was
+ * made for: the last node may forward over any of its channels with us
+ * (non-strict forwarding), and the sender never learns which. On regtest a
+ * refill arrived on the peer's one channel and was booked on the other, the
+ * route's. LND doesn't answer, or its invoice names no channel: the route's
+ * paths, the best there is.
+ */
+export async function arrivalPaths(lnd: AuthenticatedLnd, id: string, paths: readonly PaidPath[] | undefined): Promise<readonly PaidPath[] | undefined> {
+  const read = getInvoice({ lnd, id }).then(
+    (inv) => inv.payments.filter((h) => h.is_confirmed && !!h.in_channel).map((h) => ({ hops: [{ channel: h.in_channel, forward: h.tokens }] })),
+    () => [],
+  );
+  const arrived = await waitAtMost(read, ARRIVAL_READ.waitMs);
+  return arrived === TIMED_OUT || arrived.length === 0 ? paths : arrived;
 }
 
 /**
@@ -730,7 +755,8 @@ export async function executeRebalance(
         }
         opts.onEnd?.(invoice.id, "paid");
         const feeSats = paid.safe_fee ?? paid.fee;
-        const landed = landedOn(paid.paths, target.id, peerChannels);
+        // (Asked only of a peer with several channels: with one there is no other.)
+        const landed = peerChannels.length ? landedOn(await arrivalPaths(writeLnd, invoice.id, paid.paths), target.id, peerChannels) : null;
         return {
           ...attemptedHere,
           ok: true,

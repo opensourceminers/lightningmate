@@ -22,7 +22,7 @@ import assert from "node:assert/strict";
 import { cpSync } from "node:fs";
 import { RebalanceLog } from "../src/services/rebalanceLog.js";
 import { REBAL_REC_DEFAULTS, buildSourcePool, type RebalanceRecommendation, type RouteProbe } from "../src/services/rebalanceRecommend.js";
-import { SAME_PEER_SOURCE, executeRebalance, landedOn, type PeerChannelBefore } from "../src/services/rebalance.js";
+import { ARRIVAL_READ, SAME_PEER_SOURCE, executeRebalance, landedOn, type PeerChannelBefore } from "../src/services/rebalance.js";
 import { drainedSpec, planFlow, planNode, planOf, PLAN_HEIGHT, type PlanNode } from "./helpers/refillPlan.js";
 import { feeNode, type FeeChannel } from "./helpers/feeNode.js";
 import { autopilotAt, autopilotWith } from "./helpers/autopilot.js";
@@ -306,6 +306,34 @@ test("a paid refill says which channel it arrived on when that is the peer's oth
   assert.equal(single.peerChannels, undefined);
 });
 
+test("a refill the peer forwarded over another of its channels than the route was made for: this node's own invoice says where it arrived, not the route", async (t) => {
+  const node = twoChannelPeer(t);
+  const go = () => executeRebalance(node.lnd, node.lnd, { targetId: TARGET, sourceId: SOURCE, amountSats: 400_000, econRatio: 0.8 });
+  // As on regtest (LND 0.21.8): the route names the sibling, the sats came in over the target…
+  node.payArrivesOn = SIBLING;
+  node.invoiceArrivedOn = TARGET;
+  const onTarget = await go();
+  assert.equal(onTarget.ok, true, onTarget.error);
+  assert.equal(onTarget.landed, undefined);
+  // …and the other way round.
+  node.payArrivesOn = TARGET;
+  node.invoiceArrivedOn = SIBLING;
+  const onSibling = await go();
+  assert.equal(onSibling.ok, true, onSibling.error);
+  assert.deepEqual(onSibling.landed, siblingBefore);
+  // An invoice that names no channel, and an LND that doesn't answer for it: the route, the best there is.
+  node.payArrivesOn = SIBLING;
+  node.invoiceArrivedOn = "none";
+  assert.deepEqual((await go()).landed, siblingBefore);
+  const { waitMs } = ARRIVAL_READ;
+  ARRIVAL_READ.waitMs = 20;
+  t.after(() => void (ARRIVAL_READ.waitMs = waitMs));
+  node.invoiceArrivedOn = "silent";
+  const silent = await go();
+  assert.equal(silent.ok, true, silent.error);
+  assert.deepEqual(silent.landed, siblingBefore);
+});
+
 test("where a refill arrived: the channel most of it came in on — the target on a tie, and when LND names no channel of the peer", () => {
   const path = (channel: string | undefined, sats: number) => ({ hops: [{ channel: "700000x1x0", forward: sats }, { channel, forward: sats }], tokens: sats });
   const others = [siblingBefore, { id: "850000x9x0", sentBefore: 5 }];
@@ -433,8 +461,9 @@ test("while a refill toward a peer is in flight none goes into its other channel
   assert.equal(node.callsTo("router.sendPaymentV2").length, 1, "nothing sent into the sibling meanwhile");
   assert.match(two.autopilot.getState().decisions.rebalance?.text ?? "", new RegExp(`peer-${SIBLING}: a payment into its peer's other channel is still in flight`));
 
-  // It lands — on the sibling.
-  node.payArrivesOn = SIBLING;
+  // It lands — on the sibling, whatever channel its route was made for.
+  node.payArrivesOn = TARGET;
+  node.invoiceArrivedOn = SIBLING;
   node.resolvePayment(id, "succeed");
   await two.autopilot.checkInFlightRebalances();
   const [rec, ...more] = new RebalanceLog(disk).recent();

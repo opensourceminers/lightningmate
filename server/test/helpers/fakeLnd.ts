@@ -202,6 +202,11 @@ export class FakeLnd {
    *  its route, which the peer chooses (a function decides per payment).
    *  Unset: the one-hop route over 800000x1x0 of before. */
   payArrivesOn: string | ((p: FakePayment) => string | undefined) | undefined = undefined;
+  /** The channel this node's own invoice says a payment back to it arrived
+   *  on, when that is another one than its route was made for: the last node
+   *  forwards over any of its channels with us. "none": the invoice lists no
+   *  HTLC; "silent": LND never answers for a paid one. Unset: the route's. */
+  invoiceArrivedOn: string | undefined = undefined;
   /** Next channel opens: succeed (pending channel) or fail with this LND status text. */
   openFailure: string | null = null;
   /** The next closes' stream ends in this error (LND's words). */
@@ -268,8 +273,19 @@ export class FakeLnd {
         lookupInvoice: (a, cb) => {
           const id = Buffer.from(a.r_hash as Buffer).toString("hex");
           const inv = this.invoices.get(id);
-          if (!inv) cb({ details: "unable to locate invoice" });
-          else cb(null, this.invoiceRpc(inv));
+          if (!inv) return cb({ details: "unable to locate invoice" });
+          const rpc = this.invoiceRpc(inv);
+          // A refill of this node's own, paid: the HTLC it arrived by.
+          const paid = this.payments.get(id);
+          const own = paid?.status === "SUCCEEDED" ? paid : undefined;
+          const routed = own && (typeof this.payArrivesOn === "function" ? this.payArrivesOn(own) : this.payArrivesOn);
+          const arrived = this.invoiceArrivedOn ?? routed;
+          if (own && arrived === "silent") return;
+          if (own && arrived && arrived !== "none" && rpc.htlcs.length === 0) {
+            const msat = String(own.tokens * 1000);
+            rpc.htlcs = [{ accept_height: this.blockHeight, accept_time: String(nowSec()), amt_msat: msat, chan_id: chanNumber(arrived), custom_records: {}, expiry_height: this.blockHeight + 40, htlc_index: "1", mpp_total_amt_msat: msat, resolve_time: String(nowSec()), state: "SETTLED" }];
+          }
+          cb(null, rpc);
         },
         listInvoices: (a, cb) => cb(null, this.listInvoicesRpc(a)),
         listPeers: (_a, cb) => cb(null, { peers: this.peers.map((pk) => this.peerRpc(pk)) }),

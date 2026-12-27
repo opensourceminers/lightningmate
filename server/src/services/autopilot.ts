@@ -105,6 +105,7 @@ import { getAlias } from "./aliases.js";
 import {
   REBALANCE_HARD_TIMEOUT_MS,
   executeRebalance,
+  arrivalPaths,
   landedOn,
   type PaidPath,
   type PeerChannelBefore,
@@ -3863,7 +3864,7 @@ export class Autopilot {
       }
       let st: { state: "confirmed"; feeSats: number; paths?: readonly PaidPath[] } | { state: "failed" | "pending" };
       try {
-        st = await this.rebalancePaymentStatus(p.id);
+        st = await this.rebalancePaymentStatus(p.id, !!p.peerChannels?.length);
       } catch {
         continue; // LND can't say right now — ask again later
       }
@@ -8040,14 +8041,20 @@ export class Autopilot {
   private rebalanceExec(writeLnd: AuthenticatedLnd, params: RebalanceExecParams, opts: RebalanceExecOptions = {}) {
     return executeRebalance(this.readLnd, writeLnd, params, opts);
   }
-  /** How a rebalance payment we stopped waiting for has ended. */
+  /** How a rebalance payment we stopped waiting for has ended — with
+   *  `arrival`, its paths by the channels it really arrived on. */
   private async rebalancePaymentStatus(
     id: string,
+    arrival = false,
   ): Promise<{ state: "confirmed"; feeSats: number; paths?: readonly PaidPath[] } | { state: "failed" | "pending" }> {
     try {
-      const p = await getPayment({ lnd: this.writeLnd ?? this.readLnd, id });
-      // (Its paths say which channel it came back through — landedOn.)
-      if (p.is_confirmed && p.payment) return { state: "confirmed", feeSats: p.payment.safe_fee ?? p.payment.fee, paths: p.payment.paths };
+      const lnd = this.writeLnd ?? this.readLnd;
+      const p = await getPayment({ lnd, id });
+      // (The paths say which channel it came back through — landedOn.)
+      if (p.is_confirmed && p.payment) {
+        const paths = arrival ? await arrivalPaths(lnd, id, p.payment.paths) : p.payment.paths;
+        return { state: "confirmed", feeSats: p.payment.safe_fee ?? p.payment.fee, paths };
+      }
       return { state: p.is_failed ? "failed" : "pending" };
     } catch (err) {
       // 404 SentPaymentNotFound: it never reached LND.
