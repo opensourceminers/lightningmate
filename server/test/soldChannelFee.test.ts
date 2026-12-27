@@ -484,13 +484,16 @@ test("a listing of running leases from months ago keeps nothing sold any more: e
   assert.deepEqual(autopilotWith(t, {}, {}, file(200)).autopilot.capital.soldLeases(), []);
 });
 
-test("the reference for a buyer this node has no channel with yet: others' median into it — none with fewer than three public channels, or while the graph takes too long", async () => {
+test("the reference for a buyer this node has no channel with yet: others' median into it — none with fewer than three public channels, or while the graph takes too long", async (t) => {
   const node = new FakeLnd({});
   othersInto(node, PEER(5), 640);
   assert.equal(await marketInto(node.lnd, PEER(5)), 640);
   assert.equal(await marketInto(node.lnd, PEER(6)), null);
   const slow = new FakeLnd({});
   slow.override("default.describeGraph", () => undefined); // never answers
+  // The time limit's timer doesn't keep a process alive: without this Node 22 ends the test before it fires.
+  const keepAlive = setInterval(() => undefined, 1_000);
+  t.after(() => clearInterval(keepAlive));
   const started = Date.now();
   assert.equal(await marketInto(slow.lnd, PEER(5), 20), null);
   assert.ok(Date.now() - started < 2_000);
