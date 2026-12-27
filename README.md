@@ -4,7 +4,7 @@ Management and autopilot for an LND Lightning node on Umbrel. See what each
 channel earns and what needs you today, and let the autopilot look after fees,
 refills and new channels. It does nothing on its own until you switch it on.
 
-![Lightning Mate's start page](https://cdn.jsdelivr.net/gh/opensourceminers/umbrel-app-store@master/opensourceminers-lightningmate/gallery/0.9.1/1-start.png)
+![Lightning Mate's start page](https://cdn.jsdelivr.net/gh/opensourceminers/umbrel-app-store@master/opensourceminers-lightningmate/gallery/0.12.0/1-start.png)
 
 ## Install
 
